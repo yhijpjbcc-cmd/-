@@ -1,7 +1,23 @@
 {
   "$schema": "https://schema.railpack.com",
   "provider": "python",
+  "packages": {
+    "node": "22"
+  },
   "deploy": {
+    "aptPackages": [
+      "...",
+      "php-cli",
+      "composer",
+      "php-curl",
+      "php-mbstring",
+      "php-xml",
+      "php-zip",
+      "git",
+      "zip",
+      "unzip",
+      "ca-certificates"
+    ],
     "startCommand": "python railway_start.py"
   }
 }

@@ -17,8 +17,10 @@ import socket
 import tempfile
 import ast
 import unicodedata
+import stat
 from datetime import datetime, timedelta
 from flask import Flask, send_from_directory, send_file, request, jsonify, session, redirect, make_response
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # التخزين الدائم: نستخدم مسار Railway Volume إذا كان موجوداً.
@@ -38,6 +40,7 @@ PHP_DIR = os.path.join(DATA_DIR, "php_files")
 os.makedirs(PHP_DIR, exist_ok=True)
 
 app = Flask(__name__, static_folder=BASE_DIR)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.secret_key = "MERO_HOST_STABLE_SECRET_2026_XK9"
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
@@ -319,6 +322,8 @@ migrate_server_storage()
 # ============== كشف تلقائي لنوع السيرفر ==============
 def auto_detect_server_type(srv_path: str, srv: dict):
     """كشف تلقائي لنوع السيرفر من الملفات الموجودة"""
+    if srv.get("website_mode"):
+        return False
     if not os.path.exists(srv_path):
         return
     
@@ -353,6 +358,8 @@ def fix_server_types():
     """تصحيح تلقائي للسيرفرات اللي نوعها غلط"""
     updated = False
     for folder, srv in db["servers"].items():
+        if srv.get("website_mode"):
+            continue
         srv_path = srv.get("path", "")
         if os.path.exists(srv_path):
             try:
@@ -534,208 +541,713 @@ def detect_python_packages(srv_path):
     return list(dict.fromkeys(packages))
 
 
-def ensure_python_environment(srv_path, log_file=None):
-    """ينشئ .venv داخل السيرفر ويثبت المكتبات تلقائياً.
-    إذا كان المستخدم رفع requirements.txt نستخدمه كما هو؛ وإلا ننشئه تلقائياً من imports.
+def ensure_python_environment(srv_path, log_file=None, strict=False):
+    """Create an isolated Python environment and install declared or detected imports.
+
+    With strict=True, a failed dependency installation is a hard failure; callers must
+    not report a successful start when requirements are still missing.
     """
+    def write_log(message):
+        if log_file:
+            log_file.write(message + "\n")
+            log_file.flush()
+
     try:
         venv_dir = os.path.join(srv_path, ".venv")
         venv_python = os.path.join(venv_dir, "Scripts", "python.exe") if os.name == "nt" else os.path.join(venv_dir, "bin", "python")
 
         if not os.path.exists(venv_python):
-            if log_file:
-                log_file.write("\n🧰 إنشاء بيئة Python خاصة بالسيرفر...\n")
-                log_file.flush()
-            subprocess.run([sys.executable, "-m", "venv", venv_dir], cwd=srv_path, stdout=log_file or subprocess.DEVNULL, stderr=subprocess.STDOUT, timeout=120, check=False)
+            write_log("\n🧰 إنشاء بيئة Python خاصة بالمشروع...")
+            create = subprocess.run(
+                [sys.executable, "-m", "venv", venv_dir], cwd=srv_path,
+                stdout=log_file or subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                timeout=180, check=False
+            )
+            if create.returncode != 0:
+                message = "تعذر إنشاء البيئة الافتراضية للمشروع"
+                write_log("❌ " + message)
+                if strict:
+                    raise RuntimeError(message)
 
         if not os.path.exists(venv_python):
-            # fallback إذا venv غير متاح في بيئة الاستضافة.
             venv_python = sys.executable
 
         req_file = os.path.join(srv_path, "requirements.txt")
-        generated = False
         if not os.path.exists(req_file):
-            packages = detect_python_packages(srv_path)
             with open(req_file, "w", encoding="utf-8") as rf:
-                rf.write("\n".join(packages) + ("\n" if packages else ""))
-            generated = True
-            if log_file:
-                log_file.write(f"📦 تم إنشاء requirements.txt تلقائياً ({len(packages)} مكتبة)\n")
-                if packages:
-                    log_file.write("   " + ", ".join(packages) + "\n")
-                log_file.flush()
+                rf.write("")
+            write_log("📦 لم يوجد requirements.txt؛ سيتم إنشاؤه من المكتبات المكتشفة")
 
-        # إذا كان الملف موجوداً وفارغاً، لا نثبت شيئاً.
+        # Repair incomplete dependency manifests by adding imports that are not
+        # represented by existing requirement names. Never overwrite user pins.
+        detected_packages = detect_python_packages(srv_path)
         try:
             with open(req_file, "r", encoding="utf-8", errors="ignore") as rf:
-                has_requirements = bool(rf.read().strip())
-        except Exception:
-            has_requirements = False
+                existing_lines = rf.read().splitlines()
+        except OSError:
+            existing_lines = []
+        existing_names = set()
+        for line in existing_lines:
+            line = line.strip()
+            if not line or line.startswith(("#", "-")):
+                continue
+            name = re.split(r"[<>=!~;\[]", line, maxsplit=1)[0].strip().lower().replace("_", "-")
+            if name:
+                existing_names.add(name)
+        missing_packages = []
+        for package_name in detected_packages:
+            normalized = package_name.split("[")[0].lower().replace("_", "-")
+            if normalized not in existing_names:
+                missing_packages.append(package_name)
+                existing_names.add(normalized)
+        if missing_packages:
+            with open(req_file, "a", encoding="utf-8") as rf:
+                if existing_lines and existing_lines[-1].strip():
+                    rf.write("\n")
+                rf.write("\n".join(missing_packages) + "\n")
+            write_log("🧰 تمت إضافة المكتبات المكتشفة وغير الموجودة في requirements.txt: " + ", ".join(missing_packages))
 
-        if has_requirements:
-            if log_file:
-                log_file.write("📦 تثبيت مكتبات Python تلقائياً...\n")
-                log_file.flush()
-            cmd = [venv_python, "-m", "pip", "install", "--disable-pip-version-check", "-r", req_file]
-            proc = subprocess.run(cmd, cwd=srv_path, stdout=log_file or subprocess.DEVNULL, stderr=subprocess.STDOUT, timeout=300, check=False)
-            if log_file:
-                log_file.write("✅ اكتمل تثبيت المكتبات\n" if proc.returncode == 0 else "⚠️ بعض المكتبات لم تثبت بنجاح\n")
-                log_file.flush()
+        with open(req_file, "r", encoding="utf-8", errors="ignore") as rf:
+            requirements_text = rf.read().strip()
+
+        if requirements_text:
+            write_log("📦 تثبيت مكتبات Python داخل البيئة المعزولة...")
+            proc = subprocess.run(
+                [venv_python, "-m", "pip", "install", "--disable-pip-version-check", "-r", req_file],
+                cwd=srv_path, stdout=log_file or subprocess.DEVNULL,
+                stderr=subprocess.STDOUT, timeout=600, check=False
+            )
+            if proc.returncode != 0:
+                message = "فشل تثبيت مكتبات Python؛ راجع سجل الأخطاء أو أسماء الحزم في requirements.txt"
+                write_log("❌ " + message)
+                if strict:
+                    raise RuntimeError(message)
+            else:
+                write_log("✅ اكتمل تثبيت مكتبات Python بنجاح")
+        else:
+            write_log("ℹ️ لم تُكتشف مكتبات خارجية مطلوبة")
         return venv_python
     except Exception as e:
-        if log_file:
-            log_file.write(f"\n⚠️ التثبيت التلقائي: {e}\n")
-            log_file.flush()
+        write_log("\n❌ خطأ في تجهيز Python: " + str(e))
+        if strict:
+            raise
         return sys.executable
 
 
-def auto_install_deps(srv_path: str, server_type: str, log_file):
+def _install_node_dependencies(srv_path, log_file):
+    """Install/repair Node dependencies with npm, pnpm, or Yarn based on the lockfile."""
+    package_json = os.path.join(srv_path, "package.json")
+    if not os.path.isfile(package_json):
+        return True
+
+    npm = shutil.which("npm")
+    corepack = shutil.which("corepack")
+    lock_candidates = {
+        "pnpm": os.path.join(srv_path, "pnpm-lock.yaml"),
+        "yarn": os.path.join(srv_path, "yarn.lock"),
+        "npm": os.path.join(srv_path, "package-lock.json"),
+    }
+    present_locks = [name for name, path in lock_candidates.items() if os.path.isfile(path)]
+    if len(present_locks) > 1:
+        raise RuntimeError("وجدت أكثر من ملف قفل للحزم (npm/pnpm/yarn)؛ اترك ملف قفل واحداً فقط لتجنب تثبيت متضارب")
+    manager = present_locks[0] if present_locks else "npm"
+
+    if manager == "pnpm":
+        executable = shutil.which("pnpm")
+        command_prefix = [executable] if executable else ([corepack, "pnpm"] if corepack else None)
+        install_args = ["install", "--frozen-lockfile"]
+    elif manager == "yarn":
+        executable = shutil.which("yarn")
+        command_prefix = [executable] if executable else ([corepack, "yarn"] if corepack else None)
+        install_args = ["install", "--frozen-lockfile", "--non-interactive"]
+    else:
+        if not npm:
+            raise RuntimeError("npm غير مثبت على بيئة الاستضافة")
+        command_prefix = [npm]
+        install_args = ["ci", "--no-audit", "--no-fund"] if manager == "npm" and present_locks else ["install", "--no-audit", "--no-fund"]
+
+    if not command_prefix:
+        raise RuntimeError(f"المشروع يستخدم {manager} لكن {manager}/Corepack غير مثبت على بيئة الاستضافة")
+
+    digest = hashlib.sha256()
+    for key in ("package_json", manager):
+        path = package_json if key == "package_json" else lock_candidates.get(key)
+        if path and os.path.isfile(path):
+            with open(path, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+    fingerprint = digest.hexdigest()
+    marker = os.path.join(srv_path, ".mazaji_npm_fingerprint")
+    old_fingerprint = ""
+    try:
+        with open(marker, "r", encoding="ascii") as stream:
+            old_fingerprint = stream.read().strip()
+    except OSError:
+        pass
+    modules_dir = os.path.join(srv_path, "node_modules")
+    if os.path.isdir(modules_dir) and old_fingerprint == fingerprint:
+        log_file.write(f"✅ مكتبات Node.js مثبتة ومطابقة لملفات {manager}؛ تخطّي التثبيت\n")
+        return True
+
+    log_file.write(f"\n📦 تثبيت/إصلاح مكتبات Node.js باستخدام {manager}...\n")
+    log_file.flush()
+    proc = subprocess.run(command_prefix + install_args, cwd=srv_path, stdout=log_file,
+                          stderr=subprocess.STDOUT, timeout=900, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"فشل تثبيت مكتبات Node.js عبر {manager}؛ راجع سجل out.log")
+    with open(marker, "w", encoding="ascii") as stream:
+        stream.write(fingerprint)
+    log_file.write(f"✅ تم تثبيت مكتبات Node.js عبر {manager} والتحقق من نجاح الأمر\n")
+    return True
+
+
+def auto_install_deps(srv_path: str, server_type: str, log_file, strict=False):
+    """Install project dependencies and return True only when installation succeeded."""
     try:
         if server_type == "Node.js":
-            pkg = os.path.join(srv_path, "package.json")
-            if os.path.exists(pkg):
-                log_file.write("\n📦 تثبيت node_modules تلقائياً...\n")
-                log_file.flush()
-                proc = subprocess.Popen(["npm", "install"], cwd=srv_path, stdout=log_file, stderr=subprocess.STDOUT, env=os.environ.copy())
-                proc.wait(timeout=300)
-                log_file.write("✅ تم تثبيت node_modules\n" if proc.returncode == 0 else "⚠️ فشل npm install\n")
+            _install_node_dependencies(srv_path, log_file)
         elif server_type == "Python":
-            ensure_python_environment(srv_path, log_file)
+            ensure_python_environment(srv_path, log_file, strict=True)
         elif server_type == "PHP":
             composer_json = os.path.join(srv_path, "composer.json")
             if os.path.exists(composer_json):
-                log_file.write("\n📦 تثبيت PHP dependencies تلقائياً...\n")
-                log_file.flush()
-                proc = subprocess.Popen(["composer", "install", "--no-dev", "--prefer-dist"], cwd=srv_path, stdout=log_file, stderr=subprocess.STDOUT, env=os.environ.copy())
-                proc.wait(timeout=300)
-                log_file.write("✅ تم تثبيت PHP dependencies\n" if proc.returncode == 0 else "⚠️ فشل composer install\n")
+                composer = shutil.which("composer")
+                if not composer:
+                    raise RuntimeError("Composer غير مثبت على بيئة الاستضافة")
+                log_file.write("\n📦 تثبيت مكتبات PHP تلقائياً...\n"); log_file.flush()
+                proc = subprocess.run([composer, "install", "--no-dev", "--prefer-dist", "--no-interaction"],
+                                      cwd=srv_path, stdout=log_file, stderr=subprocess.STDOUT,
+                                      timeout=600, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError("فشل composer install")
+                log_file.write("✅ تم تثبيت مكتبات PHP\n")
+        log_file.flush()
+        return True
     except Exception as e:
-        log_file.write(f"\n⚠️ تثبيت تلقائي: {e}\n")
-    log_file.flush()
+        log_file.write(f"\n❌ فشل تثبيت الاعتماديات: {e}\n")
+        log_file.flush()
+        if strict:
+            raise
+        return False
+
+# يمنع طلبين متزامنين من تشغيل المشروع نفسه أكثر من مرة.
+_SERVER_START_LOCKS = {}
+_SERVER_START_LOCKS_GUARD = threading.Lock()
+
+
+def _server_start_lock(folder):
+    with _SERVER_START_LOCKS_GUARD:
+        return _SERVER_START_LOCKS.setdefault(folder, threading.Lock())
+
+
+def _process_is_alive(pid):
+    if not pid:
+        return False
+    try:
+        proc = psutil.Process(int(pid))
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+        return False
+
+
+def _server_process_is_alive(srv):
+    """Verify PID identity using creation time and the expected project cwd."""
+    pid = srv.get("pid")
+    if not _process_is_alive(pid):
+        return False
+    try:
+        process = psutil.Process(int(pid))
+        expected_created = srv.get("pid_create_time")
+        if expected_created is not None:
+            # Creation time is a stable identity check; applications may legitimately chdir.
+            return abs(process.create_time() - float(expected_created)) <= 0.1
+        # Backward compatibility for records created before PID timestamps were stored.
+        expected_cwd = srv.get("process_cwd")
+        if not expected_cwd:
+            project_path = os.path.abspath(srv.get("path", ""))
+            if srv.get("website_mode"):
+                expected_cwd = os.path.abspath(os.path.join(project_path, srv.get("site_root") or ""))
+            else:
+                expected_cwd = project_path
+        if expected_cwd:
+            actual = os.path.normcase(os.path.realpath(process.cwd()))
+            expected = os.path.normcase(os.path.realpath(expected_cwd))
+            return actual == expected
+        return False
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError, OSError):
+        return False
+
+
+def _terminate_pid_tree(pid, timeout=3):
+    """Terminate one process and all children, returning True only if it is gone."""
+    if not pid:
+        return True
+    try:
+        parent = psutil.Process(int(pid))
+        targets = parent.children(recursive=True) + [parent]
+        for process in targets:
+            try:
+                process.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        _, alive = psutil.wait_procs(targets, timeout=timeout)
+        for process in alive:
+            try:
+                process.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        psutil.wait_procs(alive, timeout=2)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+        pass
+    return not _process_is_alive(pid)
+
+
+def _tcp_port_is_open(port, timeout=0.4):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _website_http_is_ready(port, runtime="static", timeout=0.8):
+    """Check an actual HTTP response, not only an open TCP socket."""
+    paths = ["/"]
+    if runtime == "python-fastapi":
+        paths.extend(["/docs", "/openapi.json"])
+    last_status = None
+    for path in paths:
+        try:
+            response = requests.get(
+                f"http://127.0.0.1:{int(port)}{path}",
+                timeout=timeout, allow_redirects=False, stream=True,
+            )
+            last_status = response.status_code
+            response.close()
+            if 200 <= last_status < 500 and last_status != 404:
+                return True, f"HTTP {last_status}"
+        except Exception:
+            continue
+    return False, (f"HTTP {last_status}" if last_status is not None else "لا توجد استجابة HTTP")
+
+
+def _tail_file(path, max_lines=25):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return "\n".join(f.read().splitlines()[-max_lines:])
+    except Exception:
+        return ""
+
+
+def _python_site_module(entrypoint):
+    module = os.path.splitext(str(entrypoint).replace("\\", "/"))[0]
+    return module.replace("/", ".").strip(".")
+
+
+def _website_start_command(srv, python_bin, port):
+    """Build a production-ish command for the selected website runtime."""
+    root = srv.get("site_root") or srv["path"]
+    root = os.path.abspath(root if os.path.isabs(root) else os.path.join(srv["path"], root))
+    runtime = srv.get("website_runtime", "static")
+
+    if runtime == "static":
+        return [python_bin, "-m", "http.server", str(port), "--bind", "0.0.0.0", "--directory", root], root
+    if runtime == "php":
+        php = shutil.which("php")
+        if not php:
+            raise RuntimeError("PHP غير مثبت على الاستضافة؛ تأكد من إعداد PHP CLI في Railpack")
+        if srv.get("website_framework") == "laravel" and os.path.isfile(os.path.join(root, "artisan")):
+            return [php, "artisan", "serve", "--host=0.0.0.0", f"--port={port}"], root
+        return [php, "-S", f"0.0.0.0:{port}", "-t", root], root
+    if runtime == "node":
+        npm = shutil.which("npm")
+        node = shutil.which("node")
+        if not node:
+            raise RuntimeError("Node.js غير مثبت على الاستضافة")
+        package_path = os.path.join(root, "package.json")
+        package = {}
+        if os.path.exists(package_path):
+            with open(package_path, "r", encoding="utf-8") as f:
+                package = json.load(f)
+        scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+        if isinstance(scripts, dict) and scripts.get("start") and npm:
+            return [npm, "run", "start"], root
+        if isinstance(scripts, dict) and scripts.get("dev") and npm:
+            return [npm, "run", "dev", "--", "--host", "0.0.0.0", "--port", str(port)], root
+        main = package.get("main") if isinstance(package, dict) else None
+        main = main if main and os.path.isfile(os.path.join(root, main)) else None
+        if not main:
+            for candidate in ("server.js", "index.js", "app.js", "main.js"):
+                if os.path.isfile(os.path.join(root, candidate)):
+                    main = candidate; break
+        if not main:
+            raise RuntimeError("تعذر العثور على ملف تشغيل Node.js أو scripts.start في package.json")
+        return [node, main], root
+    if runtime == "python":
+        entry = srv.get("site_entrypoint") or "app.py"
+        entry_path = os.path.join(root, entry)
+        if not os.path.isfile(entry_path):
+            raise RuntimeError(f"ملف تشغيل الموقع غير موجود: {entry}")
+        framework = srv.get("website_framework", "python")
+        if framework == "django":
+            return [python_bin, entry, "runserver", f"0.0.0.0:{port}"], root
+        module = _python_site_module(entry)
+        if framework == "fastapi":
+            return [python_bin, "-m", "uvicorn", f"{module}:app", "--host", "0.0.0.0", "--port", str(port)], root
+        if framework == "flask":
+            return [python_bin, "-m", "gunicorn", f"{module}:app", "--bind", f"0.0.0.0:{port}", "--workers", "1", "--threads", "4"], root
+        return [python_bin, "-u", entry], root
+    raise RuntimeError(f"نوع موقع غير مدعوم: {runtime}")
+
+
+def _project_uses_telegram_api(project_path):
+    needles = ("telebot", "telegram.ext", "telegram.bot", "aiogram", "pyrogram", "telethon", "ApplicationBuilder", "CommandHandler")
+    try:
+        for root, dirs, files in os.walk(project_path):
+            dirs[:] = [d for d in dirs if d not in {".venv", "venv", "node_modules", "__pycache__", ".git"}]
+            for filename in files:
+                if not filename.endswith(".py"):
+                    continue
+                path = os.path.join(root, filename)
+                try:
+                    if os.path.getsize(path) > 2 * 1024 * 1024:
+                        continue
+                    with open(path, "r", encoding="utf-8", errors="ignore") as source:
+                        text = source.read().lower()
+                    if any(needle.lower() in text for needle in needles):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def _verify_telegram_token(token, timeout=8):
+    if not token:
+        return None, "لم يتم العثور على توكن داخل ملفات المشروع أو متغير BOT_TOKEN"
+    try:
+        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=timeout)
+        data = response.json()
+        if response.ok and data.get("ok") and (data.get("result") or {}).get("id"):
+            bot = data["result"]
+            return True, f"تم التحقق من تيليجرام: @{bot.get('username', 'bot')}"
+        return False, (data.get("description") or "رفض Telegram التوكن")
+    except Exception as exc:
+        return False, f"تعذر التحقق من Telegram API: {exc}"
+
 
 # ============== تشغيل السيرفر ==============
 def start_server_process(folder):
-    srv = db["servers"].get(folder)
-    if not srv:
-        return False, "السيرفر غير موجود"
-
-    # كشف تلقائي قبل التشغيل
-    auto_detect_server_type(srv["path"], srv)
-
-    server_type = srv.get("type", "Python")
-    main_file = srv.get("startup_file", "")
-
-    if not main_file:
-        main_file = detect_main_file(srv["path"], server_type)
-        if main_file:
-            srv["startup_file"] = main_file
-            save_db(db)
-        else:
-            if server_type == "Python":
-                return False, "لا يوجد ملف تشغيل Python (.py)"
-            elif server_type == "PHP":
-                return False, "لا يوجد ملف تشغيل PHP (.php)"
-            else:
-                return False, "لا يوجد ملف تشغيل Node.js (.js)"
-
-    file_path = os.path.join(srv["path"], main_file)
-    if not os.path.exists(file_path):
-        return False, f"الملف '{main_file}' غير موجود"
-
-    port = srv.get("port") or get_assigned_port()
-    srv["port"] = port
-    save_db(db)
-
-    log_path = os.path.join(srv["path"], "out.log")
-    error_path = os.path.join(srv["path"], "errors.log")
-    log_file = open(log_path, "a", encoding='utf-8')
-    log_file.write(
-        f"\n{'='*50}\n🚀 بدء التشغيل - {datetime.now()}\n"
-        f"📁 {main_file}\n🔌 المنفذ: {port}\n🏷 النوع: {server_type}\n{'='*50}\n\n"
-    )
-    log_file.flush()
-
+    lock = _server_start_lock(folder)
+    if not lock.acquire(blocking=False):
+        return False, "هناك عملية تشغيل أخرى لهذا المشروع؛ انتظر انتهائها"
+    proc = None
     try:
-        env = os.environ.copy()
-        env["PORT"] = str(port)
-        env["SERVER_PORT"] = str(port)
-        
-        if server_type == "Node.js":
-            cmd = ["node", main_file]
-        elif server_type == "PHP":
-            cmd = ["php", "-S", f"0.0.0.0:{port}", "-t", srv["path"]]
-        else:
-            # قبل تشغيل Python: إنشاء البيئة الخاصة وتثبيت المكتبات تلقائياً.
-            with open(log_path, "a", encoding="utf-8") as dep_log:
-                python_bin = ensure_python_environment(srv["path"], dep_log)
-            cmd = [python_bin, "-u", main_file]
-            
-        proc = subprocess.Popen(
-            cmd,
-            cwd=srv["path"],
-            stdout=log_file,
-            stderr=open(error_path, "a", encoding='utf-8'),
-            env=env,
-            preexec_fn=os.setsid if hasattr(os, 'setsid') else None
-        )
+        srv = db["servers"].get(folder)
+        if not srv:
+            return False, "السيرفر غير موجود"
+
+        existing_pid = srv.get("pid")
+        if _server_process_is_alive(srv):
+            if srv.get("website_mode"):
+                if not _tcp_port_is_open(srv.get("port")):
+                    return False, "العملية موجودة لكن منفذ الموقع لا يستجيب؛ لم أعتبره يعمل"
+                runtime = srv.get("website_runtime", "static")
+                readiness_runtime = "python-fastapi" if srv.get("website_framework") == "fastapi" else runtime
+                http_ok, http_detail = _website_http_is_ready(srv.get("port"), readiness_runtime)
+                if not http_ok:
+                    return False, f"العملية موجودة لكن الصفحة لا تعطي استجابة HTTP صالحة ({http_detail})"
+            elif srv.get("type") == "Python" and _project_uses_telegram_api(srv.get("path", "")):
+                existing_token = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or
+                                  find_telegram_bot_token(srv.get("path", "")))
+                token_ok, token_message = _verify_telegram_token(existing_token)
+                if not token_ok:
+                    stopped = _terminate_pid_tree(existing_pid)
+                    if stopped:
+                        srv["status"] = "Stopped"
+                        srv["pid"] = None
+                        srv.pop("pid_create_time", None)
+                        srv.pop("process_cwd", None)
+                    else:
+                        srv["provision_status"] = "failed"
+                        srv["provision_message"] = "فشل فحص Telegram API وتعذر إيقاف العملية الحالية"
+                    save_db(db)
+                    return False, "العملية موجودة لكن تحقق تيليجرام فشل: " + token_message
+            srv["status"] = "Running"
+            save_db(db)
+            return True, "✅ المشروع يعمل بالفعل؛ تم التحقق من العملية" + (" وTelegram API" if srv.get("type") == "Python" and _project_uses_telegram_api(srv.get("path", "")) else "")
+        srv["pid"] = None
+        srv.pop("pid_create_time", None)
+        srv.pop("process_cwd", None)
+        srv["status"] = "Stopped"
+
+        srv_path = os.path.abspath(srv.get("path", ""))
+        if not os.path.isdir(srv_path):
+            return False, "مجلد المشروع غير موجود"
+
+        is_website = bool(srv.get("website_mode")) or srv.get("type") == "Website"
+        if not is_website:
+            auto_detect_server_type(srv_path, srv)
+        server_type = srv.get("type", "Python")
+        main_file = srv.get("startup_file", "")
+
+        if not is_website:
+            if not main_file:
+                main_file = detect_main_file(srv_path, server_type)
+                if main_file:
+                    srv["startup_file"] = main_file
+                    save_db(db)
+                else:
+                    labels = {"Python": "Python (.py)", "PHP": "PHP (.php)", "Node.js": "Node.js (.js)"}
+                    return False, f"لا يوجد ملف تشغيل {labels.get(server_type, server_type)}"
+            file_path = safe_relative_path(srv_path, main_file)
+            if not file_path or not os.path.isfile(file_path):
+                return False, f"ملف التشغيل '{main_file}' غير موجود"
+
+        is_bot_candidate = (not is_website and server_type == "Python")
+        telegram_project = is_bot_candidate and _project_uses_telegram_api(srv_path)
+        token = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or find_telegram_bot_token(srv_path)) if telegram_project else None
+        if telegram_project and not token:
+            srv["status"] = "Stopped"
+            srv["pid"] = None
+            srv["provision_status"] = "failed"
+            srv["provision_message"] = "لم يتم العثور على توكن Telegram"
+            save_db(db)
+            return False, "تم اكتشاف مشروع Telegram لكن لم يتم العثور على BOT_TOKEN أو TELEGRAM_BOT_TOKEN داخل متغيرات Railway أو ملفات المشروع"
+
+        port = int(srv.get("port") or get_assigned_port())
+        srv["port"] = port
+        log_path = os.path.join(srv_path, "out.log")
+        error_path = os.path.join(srv_path, "errors.log")
+        os.makedirs(srv_path, exist_ok=True)
+
+        with open(log_path, "a", encoding="utf-8") as log_file:
+            log_file.write(f"\n{'='*60}\n🚀 بدء التشغيل - {datetime.now()}\n📁 {main_file or srv.get('name')}\n🔌 المنفذ: {port}\n🏷 النوع: {server_type}\n{'='*60}\n")
+            log_file.flush()
+            env = os.environ.copy()
+            env["PORT"] = str(port)
+            env["SERVER_PORT"] = str(port)
+            env["HOST"] = "0.0.0.0"
+
+            if is_website:
+                runtime = srv.get("website_runtime", "static")
+                python_bin = sys.executable
+                if runtime == "python":
+                    site_root_for_python = os.path.abspath(os.path.join(srv_path, srv.get("site_root") or ""))
+                    python_bin = ensure_python_environment(site_root_for_python, log_file, strict=True)
+                cmd, working_dir = _website_start_command(srv, python_bin, port)
+            elif server_type == "Node.js":
+                auto_install_deps(srv_path, "Node.js", log_file, strict=True)
+                node = shutil.which("node")
+                if not node:
+                    raise RuntimeError("Node.js غير مثبت على بيئة الاستضافة")
+                cmd = [node, main_file]
+                working_dir = srv_path
+            elif server_type == "PHP":
+                auto_install_deps(srv_path, "PHP", log_file, strict=True)
+                php = shutil.which("php")
+                if not php:
+                    raise RuntimeError("PHP غير مثبت على بيئة الاستضافة")
+                cmd = [php, "-S", f"0.0.0.0:{port}", "-t", srv_path]
+                working_dir = srv_path
+            else:
+                python_bin = ensure_python_environment(srv_path, log_file, strict=True)
+                cmd = [python_bin, "-u", main_file]
+                working_dir = srv_path
+
+            log_file.write("🧾 أمر التشغيل: " + " ".join(str(x) for x in cmd) + "\n")
+            log_file.flush()
+
+        with open(log_path, "a", encoding="utf-8") as stdout_log, open(error_path, "a", encoding="utf-8") as stderr_log:
+            proc = subprocess.Popen(
+                cmd, cwd=working_dir, stdout=stdout_log, stderr=stderr_log,
+                env=env, preexec_fn=os.setsid if hasattr(os, "setsid") else None
+            )
+
+        # لا نعلن الحالة Running إلا بعد بقاء العملية واستجابة الخدمة فعلياً.
+        deadline = time.monotonic() + (18 if is_website else 5)
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            if is_website:
+                if _tcp_port_is_open(port, timeout=0.35):
+                    readiness_runtime = "python-fastapi" if srv.get("website_framework") == "fastapi" else srv.get("website_runtime", "static")
+                    http_ok, http_detail = _website_http_is_ready(port, readiness_runtime, timeout=0.8)
+                    if http_ok:
+                        ready = True
+                        break
+            else:
+                # للبوتات لا يلزم منفذ HTTP؛ ثبات العملية شرط أولي، والتوكن يُفحص عبر Telegram عند توفره.
+                if time.monotonic() >= deadline - 1.5:
+                    ready = proc.poll() is None
+                    break
+            time.sleep(0.25)
+
+        if ready and is_bot_candidate and token:
+            token_ok, token_message = _verify_telegram_token(token)
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(("✅ " if token_ok else "❌ ") + token_message + "\n")
+            if not token_ok:
+                ready = False
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=4)
+                except Exception:
+                    try: proc.kill()
+                    except Exception: pass
+
+        if not ready:
+            try:
+                if proc.poll() is None:
+                    if hasattr(os, "killpg"):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=4)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+            srv["status"] = "Stopped"
+            srv["pid"] = None
+            srv.pop("pid_create_time", None)
+            srv.pop("process_cwd", None)
+            srv["provision_status"] = "failed" if srv.get("website_mode") else srv.get("provision_status")
+            save_db(db)
+            details = _tail_file(error_path) or _tail_file(log_path)
+            reason = "توقفت العملية قبل التأكد من عملها" if proc.poll() is not None else "لم يستجب منفذ الموقع خلال المهلة"
+            return False, f"❌ لم يتم تأكيد التشغيل: {reason}" + (f"\n{details}" if details else "")
+
         srv["status"] = "Running"
         srv["pid"] = proc.pid
+        process_info = psutil.Process(proc.pid)
+        srv["pid_create_time"] = process_info.create_time()
+        srv["process_cwd"] = process_info.cwd()
         srv["start_time"] = time.time()
+        if srv.get("website_mode"):
+            srv["provision_status"] = "running"
+            srv["provision_message"] = "تم تثبيت الاعتماديات والتحقق من استجابة الموقع"
         save_db(db)
-        return True, "✅ تم التشغيل"
-    except FileNotFoundError:
-        err = f"❌ المشغّل غير موجود: {'node' if server_type == 'Node.js' else 'php' if server_type == 'PHP' else 'python'}"
-        log_file.write(err + "\n")
-        log_file.close()
-        return False, err
+        suffix = " وتم التحقق من Telegram API" if telegram_project and token else ""
+        return True, "✅ تم التشغيل والتحقق من بقاء العملية" + suffix
     except Exception as e:
-        log_file.write(f"\n❌ خطأ: {e}\n")
-        log_file.close()
-        return False, str(e)
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    if hasattr(os, "killpg"):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=4)
+            except Exception:
+                try: proc.kill()
+                except Exception: pass
+        srv = db["servers"].get(folder)
+        if srv:
+            srv["status"] = "Stopped"
+            srv["pid"] = None
+            srv.pop("pid_create_time", None)
+            srv.pop("process_cwd", None)
+            if srv.get("website_mode"):
+                srv["provision_status"] = "failed"
+                srv["provision_message"] = str(e)
+            save_db(db)
+        return False, f"❌ فشل التشغيل: {e}"
+    finally:
+        lock.release()
 
+# ============== إيقاف السيرفر ==============
 def stop_server_process(folder):
-    srv = db["servers"].get(folder)
-    if not srv:
-        return
-    if srv.get("pid"):
-        try:
-            p = psutil.Process(srv["pid"])
-            if hasattr(os, 'killpg'):
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except Exception:
-                    pass
-            for child in p.children(recursive=True):
-                child.kill()
-            p.kill()
-        except Exception:
-            pass
-    srv["status"] = "Stopped"
-    srv["pid"] = None
-    save_db(db)
+    lock = _server_start_lock(folder)
+    if not lock.acquire(timeout=22):
+        return False
+    try:
+        srv = db["servers"].get(folder)
+        if not srv:
+            return False
+        pid = srv.get("pid")
+        if pid and _server_process_is_alive(srv):
+            _terminate_pid_tree(pid, timeout=3)
+        still_alive = _server_process_is_alive(srv)
+        if still_alive:
+            return False
+        srv["status"] = "Stopped"
+        srv["pid"] = None
+        srv.pop("pid_create_time", None)
+        srv.pop("process_cwd", None)
+        srv.pop("restart_after", None)
+        srv["restart_attempts"] = 0
+        save_db(db)
+        return True
+    finally:
+        lock.release()
+
 
 def restart_server(folder):
-    stop_server_process(folder)
-    time.sleep(2)
-    start_server_process(folder)
+    if not stop_server_process(folder):
+        return False, "تعذر إيقاف العملية الحالية بأمان؛ لم تتم إعادة التشغيل"
+    time.sleep(1)
+    return start_server_process(folder)
 
 # ============== مراقبة العمليات ==============
 def process_monitor():
+    """Monitor projects and prevent endless crash/restart loops."""
     while True:
         try:
-            for folder, srv in list(db["servers"].items()):
-                if srv.get("status") == "Running" and srv.get("pid"):
-                    try:
-                        p = psutil.Process(srv["pid"])
-                        if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
-                            restart_server(folder)
-                    except psutil.NoSuchProcess:
-                        restart_server(folder)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        time.sleep(15)
+            now = time.time()
+            for folder, srv in list(db.get("servers", {}).items()):
+                status = srv.get("status", "Stopped")
+                pid = srv.get("pid")
+                if status == "Running" and pid and not _server_process_is_alive(srv):
+                    started = float(srv.get("start_time") or 0)
+                    attempts = int(srv.get("restart_attempts") or 0)
+                    if started and now - started > 120:
+                        attempts = 0
+                    attempts += 1
+                    srv["status"] = "Stopped"
+                    srv["pid"] = None
+                    srv.pop("pid_create_time", None)
+                    srv.pop("process_cwd", None)
+                    srv["restart_attempts"] = attempts
+                    if attempts >= 3:
+                        srv.pop("restart_after", None)
+                        srv["provision_status"] = "failed"
+                        srv["provision_message"] = "توقف المشروع بعد 3 محاولات إعادة تشغيل؛ أوقفنا المحاولات المتكررة حتى لا يبقى في حلقة أعطال"
+                        try:
+                            with open(os.path.join(srv.get("path", ""), "errors.log"), "a", encoding="utf-8") as ef:
+                                ef.write("\n❌ تم إيقاف الإعادة التلقائية بعد 3 محاولات فاشلة\n")
+                        except Exception:
+                            pass
+                    else:
+                        srv["restart_after"] = now + min(5 * attempts, 20)
+                        srv["provision_message"] = f"العملية توقفت؛ إعادة محاولة {attempts}/3 مجدولة"
+                    save_db(db)
+
+                restart_after = srv.get("restart_after")
+                if status == "Stopped" and restart_after and now >= float(restart_after):
+                    srv.pop("restart_after", None)
+                    save_db(db)
+                    ok, message = start_server_process(folder)
+                    if not ok:
+                        attempts = int(srv.get("restart_attempts") or 0) + 1
+                        srv["restart_attempts"] = attempts
+                        if attempts >= 3:
+                            srv["provision_status"] = "failed"
+                            srv["provision_message"] = "فشلت 3 محاولات إعادة تشغيل: " + message
+                        else:
+                            srv["restart_after"] = time.time() + min(5 * attempts, 20)
+                            srv["provision_message"] = message
+                        save_db(db)
+                    else:
+                        srv["provision_message"] = "تمت إعادة التشغيل والتحقق من العملية"
+                        save_db(db)
+        except Exception as exc:
+            print(f"⚠️ process monitor: {exc}")
+        time.sleep(5)
 
 threading.Thread(target=process_monitor, daemon=True).start()
 
@@ -1301,6 +1813,9 @@ def find_telegram_bot_token(srv_path: str):
 
 def get_server_open_url(folder: str, srv: dict):
     """إرجاع رابط فتح مناسب للسيرفر."""
+    if srv.get("website_mode"):
+        base = request.host_url.rstrip("/")
+        return {"kind": "website", "url": f"{base}/site/{quote(folder, safe='')}/", "label": "فتح الموقع"}
     token = find_telegram_bot_token(srv.get("path", ""))
     if token:
         try:
@@ -1351,8 +1866,8 @@ def proxy_user_site(folder, subpath):
     if not srv or not srv.get("port"):
         return "الموقع غير متاح", 404
 
-    # لا نسمح بالوصول إلى سيرفرات الآخرين عبر هذا المسار.
-    if srv.get("owner") != session.get("username"):
+    # Published Website projects are public; ordinary bot/server consoles remain private.
+    if not srv.get("website_mode") and srv.get("owner") != session.get("username"):
         return "غير مصرح", 403
 
     if srv.get("status") != "Running":
@@ -1380,11 +1895,24 @@ def proxy_user_site(folder, subpath):
         excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
         headers = [(k, v) for k, v in upstream.headers.items()
                    if k.lower() not in excluded]
+        prefix = f"/site/{quote(unquote(folder), safe='')}/"
+        content_type = upstream.headers.get("Content-Type", "").lower()
 
         from flask import Response
-        response = Response(upstream.iter_content(chunk_size=8192),
-                            status=upstream.status_code,
-                            headers=headers)
+        if "text/html" in content_type or "text/css" in content_type:
+            body = upstream.content.decode("utf-8", errors="replace")
+            # Rewrite root-absolute local assets so they remain under the per-project proxy path.
+            body = re.sub(r"((?:href|src|action)\s*=\s*[\"'])/(?!/)", lambda m: m.group(1) + prefix, body, flags=re.IGNORECASE)
+            body = re.sub(r"url\(\s*([\"']?)/(?!/)", lambda m: "url(" + m.group(1) + prefix, body, flags=re.IGNORECASE)
+            response = Response(body, status=upstream.status_code, headers=headers)
+        else:
+            response = Response(upstream.iter_content(chunk_size=8192),
+                                status=upstream.status_code,
+                                headers=headers)
+        location = response.headers.get("Location")
+        if location and location.startswith("/") and not location.startswith("//"):
+            response.headers["Location"] = prefix + location.lstrip("/")
+        response.headers["Cache-Control"] = response.headers.get("Cache-Control", "no-store")
         return response
     except Exception as e:
         return f"تعذر فتح الموقع: {e}", 502
@@ -1426,7 +1954,10 @@ def list_servers():
                 "cpu_limit": srv.get("cpu_limit", 0.5),
                 "disk_used": disk_used_mb,
                 "can_open": bool(srv.get("port")),
-                "open_kind": "telegram" if find_telegram_bot_token(srv.get("path", "")) else "website"
+                "open_kind": "website" if srv.get("website_mode") else ("telegram" if find_telegram_bot_token(srv.get("path", "")) else "website"),
+                "provision_status": srv.get("provision_status", "idle"),
+                "provision_message": srv.get("provision_message", ""),
+                "website_runtime": srv.get("website_runtime")
             })
     user = db["users"].get(session["username"], {})
     return jsonify({
@@ -1496,18 +2027,17 @@ def server_action(folder, action):
     if not srv or srv["owner"] != session["username"]:
         return jsonify({"success": False, "message": "غير مصرح"})
     if action == "start":
-        if srv.get("status") == "Running":
-            return jsonify({"success": False, "message": "الخادم يعمل بالفعل"})
         ok, msg = start_server_process(folder)
         return jsonify({"success": ok, "message": msg})
     elif action == "stop":
-        stop_server_process(folder)
-        return jsonify({"success": True, "message": "🛑 تم الإيقاف"})
+        ok = stop_server_process(folder)
+        return jsonify({"success": ok, "message": "🛑 تم الإيقاف" if ok else "تعذر إيقاف العملية"})
     elif action == "restart":
-        restart_server(folder)
-        return jsonify({"success": True, "message": "🔄 تم إعادة التشغيل"})
+        ok, msg = restart_server(folder)
+        return jsonify({"success": ok, "message": msg})
     elif action == "delete":
-        stop_server_process(folder)
+        if not stop_server_process(folder):
+            return jsonify({"success": False, "message": "تعذر إيقاف العملية؛ لم يتم حذف المشروع"}), 409
         if os.path.exists(srv["path"]):
             shutil.rmtree(srv["path"], ignore_errors=True)
         del db["servers"][folder]
@@ -1720,6 +2250,504 @@ def _auto_install_after_upload(srv_path: str, server_type: str, log_path: str):
             pass
 
 
+def _website_project_root(project_path):
+    """Resolve common ZIP layouts where the actual site sits in one wrapper folder."""
+    current = os.path.abspath(project_path)
+    ignored = {".git", "__MACOSX", "node_modules", ".venv", "venv", "__pycache__"}
+    for _ in range(4):
+        names = [n for n in os.listdir(current) if n not in ignored and not n.startswith(".")]
+        markers = {"package.json", "composer.json", "manage.py", "requirements.txt", "index.html", "index.htm", "index.php"}
+        if any(name in markers for name in names):
+            return current
+        dirs = [n for n in names if os.path.isdir(os.path.join(current, n))]
+        files = [n for n in names if os.path.isfile(os.path.join(current, n))]
+        if len(dirs) == 1 and not files:
+            current = os.path.join(current, dirs[0])
+            continue
+        nested_markers = []
+        for walk_root, walk_dirs, walk_files in os.walk(current):
+            walk_dirs[:] = [d for d in walk_dirs if d not in ignored]
+            if os.path.relpath(walk_root, current).count(os.sep) >= 3:
+                walk_dirs[:] = []
+            if any(name in markers for name in walk_files):
+                nested_markers.append(walk_root)
+                if len(nested_markers) > 1:
+                    break
+        if len(nested_markers) == 1:
+            return nested_markers[0]
+        break
+    return current
+
+
+def _analyse_website_project(project_path):
+    """Detect static HTML, Node, PHP/Laravel, Django, Flask or FastAPI projects."""
+    project_abs = os.path.abspath(project_path)
+    root = _website_project_root(project_abs)
+    rel_root = os.path.relpath(root, project_abs)
+    rel_root = "" if rel_root == "." else rel_root
+
+    def relative(path):
+        value = os.path.relpath(os.path.abspath(path), project_abs)
+        return "" if value == "." else value.replace(os.sep, "/")
+
+    package_file = os.path.join(root, "package.json")
+    if os.path.isfile(package_file):
+        try:
+            with open(package_file, "r", encoding="utf-8") as f:
+                package = json.load(f)
+        except Exception as exc:
+            raise ValueError(f"ملف package.json غير صالح: {exc}")
+        if not isinstance(package, dict):
+            raise ValueError("package.json يجب أن يحتوي كائن JSON")
+        return {"runtime": "node", "framework": "node", "root": rel_root,
+                "project_root": rel_root, "entrypoint": package.get("main", "")}
+
+    if os.path.isfile(os.path.join(root, "manage.py")):
+        return {"runtime": "python", "framework": "django", "root": rel_root,
+                "project_root": rel_root, "entrypoint": "manage.py"}
+
+    composer_file = os.path.join(root, "composer.json")
+    php_index = os.path.join(root, "index.php")
+    public_php_index = os.path.join(root, "public", "index.php")
+    artisan_file = os.path.join(root, "artisan")
+    if os.path.isfile(artisan_file) and os.path.isfile(public_php_index):
+        return {"runtime": "php", "framework": "laravel", "root": rel_root,
+                "project_root": rel_root, "entrypoint": "artisan"}
+    if os.path.isfile(php_index):
+        return {"runtime": "php", "framework": "php", "root": rel_root,
+                "project_root": rel_root, "entrypoint": "index.php"}
+    if os.path.isfile(public_php_index):
+        return {"runtime": "php", "framework": "php", "root": relative(os.path.dirname(public_php_index)),
+                "project_root": rel_root, "entrypoint": "index.php"}
+
+    py_candidates = []
+    python_text = []
+    for walk_root, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
+        depth = os.path.relpath(walk_root, root).count(os.sep)
+        if depth > 3:
+            dirs[:] = []
+            continue
+        for filename in files:
+            if filename.endswith(".py"):
+                rel = os.path.relpath(os.path.join(walk_root, filename), root).replace(os.sep, "/")
+                py_candidates.append(rel)
+                if len(python_text) < 8:
+                    try:
+                        with open(os.path.join(walk_root, filename), "r", encoding="utf-8", errors="ignore") as f:
+                            python_text.append(f.read(250000))
+                    except Exception:
+                        pass
+    joined = "\n".join(python_text).lower()
+    if py_candidates and ("from flask" in joined or "import flask" in joined):
+        preferred = next((x for x in py_candidates if os.path.basename(x) in {"app.py", "main.py", "wsgi.py"}), py_candidates[0])
+        return {"runtime": "python", "framework": "flask", "root": rel_root,
+                "project_root": rel_root, "entrypoint": preferred}
+    if py_candidates and ("from fastapi" in joined or "import fastapi" in joined):
+        preferred = next((x for x in py_candidates if os.path.basename(x) in {"main.py", "app.py"}), py_candidates[0])
+        return {"runtime": "python", "framework": "fastapi", "root": rel_root,
+                "project_root": rel_root, "entrypoint": preferred}
+
+    html_candidates = []
+    php_candidates = []
+    for walk_root, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
+        for filename in files:
+            low = filename.lower()
+            if low.endswith((".html", ".htm")):
+                html_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root))
+            elif low.endswith(".php"):
+                php_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root))
+
+    # A PHP project must never be served as static text: that could expose PHP source.
+    if php_candidates or os.path.isfile(composer_file):
+        preferred_php = next((x for x in php_candidates if os.path.basename(x).lower() == "index.php"), None)
+        if not preferred_php and php_candidates:
+            preferred_php = php_candidates[0]
+        if preferred_php:
+            php_entry_abs = os.path.abspath(os.path.join(root, preferred_php))
+            php_docroot = os.path.dirname(php_entry_abs)
+            entry_name = os.path.basename(php_entry_abs)
+            if entry_name.lower() != "index.php" and not os.path.exists(os.path.join(php_docroot, "index.php")):
+                # Make the selected PHP page the safe default page without copying it or losing assets.
+                with open(os.path.join(php_docroot, "index.php"), "w", encoding="utf-8") as f:
+                    f.write("<?php require __DIR__ . '/' . " + repr(entry_name) + "; ?>")
+            return {"runtime": "php", "framework": "php", "root": relative(php_docroot),
+                    "project_root": rel_root, "entrypoint": "index.php"}
+        raise ValueError("تم العثور على composer.json لكن لم أجد index.php أو صفحة PHP لتشغيلها")
+
+    if html_candidates:
+        preferred = next((x for x in html_candidates if os.path.basename(x).lower() in {"index.html", "index.htm"}), html_candidates[0])
+        preferred_abs = os.path.abspath(os.path.join(root, preferred))
+        static_root = os.path.dirname(preferred_abs)
+        static_rel_root = relative(static_root)
+        if os.path.basename(preferred_abs).lower() not in {"index.html", "index.htm"}:
+            redirect_name = os.path.basename(preferred_abs)
+            redirect_file = os.path.join(static_root, "index.html")
+            if not os.path.exists(redirect_file):
+                with open(redirect_file, "w", encoding="utf-8") as redirect:
+                    redirect.write('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=' + quote(redirect_name) + '"><title>Opening site</title>')
+        return {"runtime": "static", "framework": "static", "root": static_rel_root,
+                "project_root": rel_root, "entrypoint": "index.html"}
+
+    if py_candidates:
+        preferred = next((x for x in py_candidates if os.path.basename(x) in {"app.py", "main.py", "run.py"}), py_candidates[0])
+        return {"runtime": "python", "framework": "python", "root": rel_root,
+                "project_root": rel_root, "entrypoint": preferred}
+
+    # Standalone Node server files can still be hosted even when package.json is missing.
+    js_candidates = []
+    for walk_root, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
+        for filename in files:
+            if filename.endswith((".js", ".mjs", ".cjs")):
+                js_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root).replace(os.sep, "/"))
+    if js_candidates:
+        preferred = next((x for x in js_candidates if os.path.basename(x) in {"server.js", "index.js", "app.js", "main.js"}), js_candidates[0])
+        return {"runtime": "node", "framework": "node", "root": rel_root,
+                "project_root": rel_root, "entrypoint": preferred}
+
+    raise ValueError("لم أجد موقعاً قابلاً للتشغيل. ارفع ZIP يحتوي index.html أو package.json أو مشروع Python/PHP")
+
+
+def _append_requirement(requirements_path, package_name):
+    try:
+        existing = ""
+        if os.path.isfile(requirements_path):
+            with open(requirements_path, "r", encoding="utf-8", errors="ignore") as f:
+                existing = f.read()
+        base = package_name.split("[")[0].lower().replace("_", "-")
+        present = any(line.strip() and not line.lstrip().startswith("#") and
+                      re.split(r"[<>=!~;\[]", line.strip(), maxsplit=1)[0].lower().replace("_", "-") == base
+                      for line in existing.splitlines())
+        if not present:
+            with open(requirements_path, "a", encoding="utf-8") as f:
+                if existing and not existing.endswith("\n"):
+                    f.write("\n")
+                f.write(package_name + "\n")
+    except Exception as exc:
+        raise RuntimeError(f"تعذر تحديث requirements.txt: {exc}")
+
+
+def _install_website_dependencies(folder, srv):
+    path = srv["path"]
+    site_root = os.path.abspath(os.path.join(path, srv.get("site_root") or ""))
+    project_root = os.path.abspath(os.path.join(path, srv.get("website_project_root") or srv.get("site_root") or ""))
+    runtime = srv.get("website_runtime", "static")
+    log_path = os.path.join(path, "out.log")
+    with open(log_path, "a", encoding="utf-8") as log:
+        log.write(f"\n{'='*55}\n🧩 فحص موقع الويب وتثبيت الاعتماديات ({runtime})\n{'='*55}\n")
+        log.flush()
+        if runtime == "static":
+            log.write("✅ موقع HTML/CSS/JS ثابت — لا يحتاج تثبيت مكتبات خارجية\n")
+            return True
+        if runtime == "node":
+            package_path = os.path.join(site_root, "package.json")
+            with open(package_path, "r", encoding="utf-8") as f:
+                package = json.load(f)
+            _install_node_dependencies(site_root, log)
+            scripts = package.get("scripts", {}) or {}
+            if scripts.get("build") and not scripts.get("start") and not scripts.get("dev"):
+                npm = shutil.which("npm")
+                if not npm:
+                    raise RuntimeError("npm غير متوفر على الاستضافة لتنفيذ build")
+                log.write("🏗️ بناء ملفات الموقع...\n"); log.flush()
+                build = subprocess.run([npm, "run", "build"], cwd=site_root, stdout=log,
+                                        stderr=subprocess.STDOUT, timeout=900, check=False)
+                if build.returncode != 0:
+                    raise RuntimeError("فشل بناء الموقع عبر npm run build")
+                for candidate in ("dist", "build", "out"):
+                    candidate_path = os.path.join(site_root, candidate)
+                    if os.path.isfile(os.path.join(candidate_path, "index.html")):
+                        srv["website_runtime"] = "static"
+                        srv["site_root"] = os.path.relpath(candidate_path, path)
+                        log.write(f"✅ تم بناء الموقع وسيتم تقديم الملفات من {candidate}\n")
+                        break
+            log.write("✅ انتهى إعداد Node.js\n")
+            return True
+        if runtime == "php":
+            composer_json = os.path.join(project_root, "composer.json")
+            if os.path.isfile(composer_json):
+                composer = shutil.which("composer")
+                if not composer:
+                    raise RuntimeError("Composer غير مثبت على الاستضافة؛ لا يمكن تثبيت composer.json")
+                proc = subprocess.run([composer, "install", "--no-dev", "--prefer-dist", "--no-interaction"],
+                                      cwd=project_root, stdout=log, stderr=subprocess.STDOUT,
+                                      timeout=900, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError("فشل تثبيت مكتبات PHP عبر Composer")
+            if not shutil.which("php"):
+                raise RuntimeError("PHP غير مثبت على الاستضافة")
+            log.write("✅ انتهى إعداد PHP\n")
+            return True
+        if runtime == "python":
+            framework = srv.get("website_framework", "python")
+            req_file = os.path.join(site_root, "requirements.txt")
+            python_bin = ensure_python_environment(site_root, log, strict=True)
+            if framework in {"flask", "fastapi"}:
+                runner = "gunicorn" if framework == "flask" else "uvicorn"
+                proc = subprocess.run([python_bin, "-m", "pip", "install", "--disable-pip-version-check", runner],
+                                      cwd=site_root, stdout=log, stderr=subprocess.STDOUT,
+                                      timeout=600, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"تعذر تثبيت مشغل موقع Python ({runner})")
+            log.write("✅ انتهى إعداد Python\n")
+            return True
+        raise RuntimeError(f"نوع تشغيل غير معروف: {runtime}")
+
+
+def _safe_extract_zip(zip_path, destination, max_unpacked_bytes=1024 * 1024 * 1024):
+    total = 0
+    base = os.path.abspath(destination)
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        bad = archive.testzip()
+        if bad:
+            raise ValueError(f"ملف ZIP تالف عند: {bad}")
+        for info in archive.infolist():
+            name = info.filename.replace("\\", "/")
+            target = safe_relative_path(base, name)
+            if not target:
+                raise ValueError("ملف ZIP يحتوي مساراً غير آمن")
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError("ملفات الاختصار الرمزي داخل ZIP غير مسموحة")
+            total += int(info.file_size or 0)
+            if total > max_unpacked_bytes:
+                raise ValueError("حجم الملفات بعد فك الضغط يتجاوز الحد المسموح (1GB)")
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(info, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    return total
+
+
+def _set_provision_state(srv, state, message):
+    srv["provision_status"] = state
+    srv["provision_message"] = message
+    srv["provision_updated_at"] = datetime.now().isoformat(timespec="seconds")
+    save_db(db)
+
+
+def _provision_website(folder):
+    srv = db["servers"].get(folder)
+    if not srv:
+        return
+    try:
+        _set_provision_state(srv, "installing", "جاري تحليل نوع الموقع وتثبيت المكتبات")
+        _install_website_dependencies(folder, srv)
+        save_db(db)
+        _set_provision_state(srv, "starting", "اكتمل التثبيت؛ جاري تشغيل الموقع وفحص المنفذ")
+        ok, message = start_server_process(folder)
+        if not ok:
+            _set_provision_state(srv, "failed", message)
+            return
+        _set_provision_state(srv, "running", "الموقع يعمل وتم التأكد من استجابة منفذه")
+    except Exception as exc:
+        srv["status"] = "Stopped"
+        srv["pid"] = None
+        srv.pop("pid_create_time", None)
+        srv.pop("process_cwd", None)
+        _set_provision_state(srv, "failed", str(exc))
+        try:
+            with open(os.path.join(srv["path"], "out.log"), "a", encoding="utf-8") as log:
+                log.write(f"\n❌ فشل تجهيز الموقع: {exc}\n")
+        except Exception:
+            pass
+
+
+@app.route('/api/server/website-upload', methods=['POST'])
+def create_website_from_upload():
+    """Create a website project from a ZIP or a selected folder, install packages and start it."""
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    username = session["username"]
+    user = db["users"].get(username)
+    if not user:
+        return jsonify({"success": False, "message": "المستخدم غير موجود"}), 404
+    count = sum(1 for item in db["servers"].values() if item.get("owner") == username)
+    if count >= user.get("max_servers", 2):
+        return jsonify({"success": False, "message": f"وصلت للحد الأقصى ({user.get('max_servers', 2)}) مشروع"}), 403
+
+    name = (request.form.get("name") or "").strip()
+    if not name or len(name) > 60:
+        return jsonify({"success": False, "message": "اكتب اسماً للموقع (بحد أقصى 60 حرفاً)"}), 400
+    zip_file = request.files.get("project_zip")
+    uploads = request.files.getlist("files[]")
+    rel_paths = request.form.getlist("paths[]")
+    if not (zip_file and zip_file.filename) and not any(f and f.filename for f in uploads):
+        return jsonify({"success": False, "message": "اختر ملف ZIP أو مجلد الموقع أولاً"}), 400
+    if zip_file and zip_file.filename and uploads:
+        return jsonify({"success": False, "message": "اختر ZIP أو ملفات المجلد، وليس الاثنين معاً"}), 400
+
+    plan_id = user.get("plan", "free")
+    plan = db["plans"].get(plan_id, db["plans"].get("free", {}))
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_") or "website"
+    folder = "site_" + secrets.token_hex(20)
+    path = os.path.abspath(os.path.join(get_user_servers_dir(username), folder))
+    expected = os.path.abspath(_safe_server_dir(username, folder))
+    if os.path.commonpath([expected, path]) != expected:
+        return jsonify({"success": False, "message": "مسار المشروع غير آمن"}), 400
+    os.makedirs(path, exist_ok=False)
+    try:
+        if zip_file and zip_file.filename:
+            filename = safe_user_filename(zip_file.filename)
+            if not filename or not filename.lower().endswith(".zip"):
+                raise ValueError("يجب اختيار ملف ZIP صالح")
+            zip_path = os.path.join(path, filename)
+            zip_file.save(zip_path)
+            _safe_extract_zip(zip_path, path)
+            os.remove(zip_path)
+        else:
+            uploaded_count = 0
+            for index, uploaded in enumerate(uploads):
+                if not uploaded or not uploaded.filename:
+                    continue
+                relative = rel_paths[index] if index < len(rel_paths) and rel_paths[index] else uploaded.filename
+                target = safe_relative_path(path, relative)
+                if not target:
+                    raise ValueError(f"مسار ملف غير صالح: {relative}")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                uploaded.save(target)
+                uploaded_count += 1
+            if not uploaded_count:
+                raise ValueError("لم يتم اختيار أي ملف صالح")
+
+        analysis = _analyse_website_project(path)
+        site_root = analysis.get("root") or ""
+        site_root_abs = os.path.abspath(os.path.join(path, site_root))
+        if os.path.commonpath([path, site_root_abs]) != path:
+            raise ValueError("مجلد الموقع غير آمن")
+        port = get_assigned_port()
+        db["servers"][folder] = {
+            "name": name,
+            "owner": username,
+            "path": path,
+            "type": "Website",
+            "status": "Stopped",
+            "created_at": str(datetime.now()),
+            "startup_file": analysis.get("entrypoint", ""),
+            "pid": None,
+            "port": port,
+            "plan": plan_id,
+            "storage_limit": plan.get("storage", 512000),
+            "ram_limit": plan.get("ram", 256),
+            "cpu_limit": plan.get("cpu", 0.5),
+            "website_mode": True,
+            "website_runtime": analysis["runtime"],
+            "website_framework": analysis.get("framework", analysis["runtime"]),
+            "site_root": site_root,
+            "website_project_root": analysis.get("project_root", analysis.get("root", "")),
+            "site_entrypoint": analysis.get("entrypoint", ""),
+            "provision_status": "queued",
+            "provision_message": "تم رفع المشروع؛ بانتظار بدء التحليل والتثبيت"
+        }
+        save_db(db)
+        threading.Thread(target=_provision_website, args=(folder,), daemon=True).start()
+        return jsonify({
+            "success": True,
+            "queued": True,
+            "folder": folder,
+            "server_type": "Website",
+            "runtime": analysis["runtime"],
+            "message": "تم استلام الموقع. يجري الآن تحليل الملفات وتثبيت المكتبات ثم اختبار رابط الفتح؛ لن يظهر نجاح قبل اكتمال الفحص."
+        }), 202
+    except Exception as exc:
+        shutil.rmtree(path, ignore_errors=True)
+        return jsonify({"success": False, "message": f"فشل تجهيز المشروع: {exc}"}), 400
+
+
+@app.route('/api/server/provision-status/<folder>')
+def website_provision_status(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db["servers"].get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    status = srv.get("provision_status", "idle")
+    result = {
+        "success": True,
+        "status": status,
+        "message": srv.get("provision_message", ""),
+        "server_status": srv.get("status", "Stopped"),
+        "runtime": srv.get("website_runtime")
+    }
+    if status == "running" and srv.get("status") == "Running" and srv.get("website_mode"):
+        result["url"] = f"{request.host_url.rstrip('/')}/site/{quote(folder, safe='')}/"
+    return jsonify(result)
+
+
+@app.route('/api/files/clear/<folder>', methods=['POST'])
+def clear_all_project_files(folder):
+    """Remove every file and folder inside the selected server workspace, not app/runtime data."""
+    data = request.get_json(silent=True) or {}
+    if data.get("confirm") != "DELETE_ALL_FILES":
+        return jsonify({"success": False, "message": "يلزم تأكيد عملية حذف الكل"}), 400
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db["servers"].get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    root = os.path.abspath(srv.get("path", ""))
+    expected = os.path.abspath(_safe_server_dir(srv.get("owner"), folder) or "")
+    users_root = os.path.abspath(USERS_DIR)
+    try:
+        if not expected or os.path.normcase(root) != os.path.normcase(expected):
+            return jsonify({"success": False, "message": "تم رفض المسار لحماية ملفات الاستضافة الأساسية"}), 400
+        if os.path.commonpath([users_root, root]) != users_root or root == users_root:
+            return jsonify({"success": False, "message": "المسار خارج مساحة المشروع المسموحة"}), 400
+        if not os.path.isdir(root):
+            os.makedirs(root, exist_ok=True)
+        if not stop_server_process(folder):
+            return jsonify({"success": False, "message": "تعذر إيقاف العملية الحالية بأمان؛ لم يتم حذف أي ملف"}), 409
+
+        deleted_files = 0
+        deleted_dirs = 0
+        failures = []
+        for entry in os.scandir(root):
+            target = entry.path
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    os.unlink(target)
+                    deleted_files += 1
+                else:
+                    for walk_root, dirs, files in os.walk(target, topdown=True, followlinks=False):
+                        deleted_dirs += len(dirs)
+                        deleted_files += len(files)
+                    shutil.rmtree(target)
+                    deleted_dirs += 1
+            except Exception as exc:
+                failures.append(f"{entry.name}: {exc}")
+        remaining = os.listdir(root)
+        if remaining:
+            return jsonify({
+                "success": False,
+                "message": "تعذر تفريغ بعض العناصر؛ لا أعتبر العملية ناجحة",
+                "remaining": remaining,
+                "errors": failures
+            }), 500
+
+        srv["status"] = "Stopped"
+        srv["pid"] = None
+        srv.pop("pid_create_time", None)
+        srv.pop("process_cwd", None)
+        srv["startup_file"] = ""
+        srv["type"] = "Python"
+        for key in ("website_mode", "website_runtime", "website_framework", "site_root", "website_project_root", "site_entrypoint", "provision_status", "provision_message", "provision_updated_at"):
+            srv.pop(key, None)
+        save_db(db)
+        return jsonify({
+            "success": True,
+            "message": f"تم تفريغ المشروع بالكامل والتحقق من خلو المجلد ({deleted_files} ملف و{deleted_dirs} مجلد)",
+            "deleted_files": deleted_files,
+            "deleted_dirs": deleted_dirs,
+            "remaining": []
+        })
+    except Exception as exc:
+        return jsonify({"success": False, "message": f"فشل حذف الكل: {exc}"}), 500
+
+
 @app.route('/api/server/auto-upload', methods=['POST'])
 def auto_create_server_from_upload():
     """رفع ملف مباشرة من لوحة المستخدم وإنشاء السيرفر تلقائياً."""
@@ -1770,10 +2798,8 @@ def auto_create_server_from_upload():
         f.save(os.path.join(path, filename))
         if ext == '.zip':
             zip_path = os.path.join(path, filename)
-            with zipfile.ZipFile(zip_path, 'r') as zf:
-                if zf.testzip():
-                    raise ValueError("ملف ZIP تالف")
-                zf.extractall(path)
+            _safe_extract_zip(zip_path, path)
+            os.remove(zip_path)
             # تحديد نوع المشروع وملف التشغيل من المحتوى بعد فك الضغط.
             if os.path.exists(os.path.join(path, "package.json")) or any(name.endswith('.js') for name in os.listdir(path)):
                 server_type = "Node.js"
@@ -1796,26 +2822,35 @@ def auto_create_server_from_upload():
             "plan": plan_id,
             "storage_limit": plan["storage"],
             "ram_limit": plan["ram"],
-            "cpu_limit": plan["cpu"]
+            "cpu_limit": plan["cpu"],
+            "provision_status": "queued",
+            "provision_message": "تم رفع المشروع؛ جاري فحص الاعتماديات والتشغيل"
         }
         save_db(db)
 
         log_path = os.path.join(path, "out.log")
         def install_and_start():
+            srv_record = db["servers"].get(folder)
+            if not srv_record:
+                return
             try:
-                with open(log_path, "a", encoding="utf-8") as lf:
-                    auto_install_deps(path, server_type, lf)
+                _set_provision_state(srv_record, "starting", "جاري فحص المكتبات وتشغيل العملية")
                 ok, start_msg = start_server_process(folder)
+                if ok:
+                    _set_provision_state(srv_record, "running", start_msg)
+                else:
+                    _set_provision_state(srv_record, "failed", start_msg)
                 with open(log_path, "a", encoding="utf-8") as lf:
-                    lf.write(f"\n🚀 التشغيل التلقائي: {start_msg}\n")
+                    lf.write(f"\n🚀 نتيجة التشغيل التلقائي: {start_msg}\n")
             except Exception as exc:
+                _set_provision_state(srv_record, "failed", str(exc))
                 try:
                     with open(log_path, "a", encoding="utf-8") as lf:
                         lf.write(f"\n❌ التشغيل التلقائي: {exc}\n")
                 except Exception:
                     pass
         threading.Thread(target=install_and_start, daemon=True).start()
-        return jsonify({"success": True, "message": "✅ تم إنشاء السيرفر ورفع الملف — جاري تثبيت المكتبات وتشغيله تلقائياً", "folder": folder, "server_type": server_type})
+        return jsonify({"success": True, "queued": True, "message": "تم رفع الملف. يجري الآن فحص المكتبات والتحقق من بقاء العملية؛ لن يظهر نجاح قبل التأكد.", "folder": folder, "server_type": server_type}), 202
     except Exception as e:
         shutil.rmtree(path, ignore_errors=True)
         return jsonify({"success": False, "message": f"فشل إنشاء السيرفر: {e}"}), 500
@@ -2100,80 +3135,34 @@ def install_requirements(folder):
     srv = db["servers"].get(folder)
     if not srv or srv["owner"] != session["username"]:
         return jsonify({"success": False})
+    if srv.get("website_mode"):
+        _set_provision_state(srv, "installing", "جاري تثبيت مكتبات الموقع")
+        def install_site_deps():
+            try:
+                _install_website_dependencies(folder, srv)
+                save_db(db)
+                _set_provision_state(srv, "ready", "اكتمل تثبيت مكتبات الموقع")
+            except Exception as exc:
+                _set_provision_state(srv, "failed", str(exc))
+        threading.Thread(target=install_site_deps, daemon=True).start()
+        return jsonify({"success": True, "queued": True, "message": "بدأ فحص وتثبيت مكتبات الموقع"}), 202
     server_type = srv.get("type", "Python")
     log_path = os.path.join(srv["path"], "out.log")
-    
-    if server_type == "Node.js":
-        deps_file = os.path.join(srv["path"], "package.json")
-        file_name = "package.json"
-        if not os.path.exists(deps_file):
-            return jsonify({"success": False, "message": f"{file_name} غير موجود"})
+    if server_type == "Node.js" and not os.path.isfile(os.path.join(srv["path"], "package.json")):
+        return jsonify({"success": False, "message": "package.json غير موجود"}), 404
+    if server_type == "PHP" and not os.path.isfile(os.path.join(srv["path"], "composer.json")):
+        return jsonify({"success": False, "message": "composer.json غير موجود"}), 404
+
+    _set_provision_state(srv, "installing", f"جاري تثبيت اعتماديات {server_type}")
+    def install_standard_deps():
         try:
-            with open(log_path, "a", encoding='utf-8') as lf:
-                lf.write(f"\n{'='*50}\n📦 تثبيت Node.js...\n{'='*50}\n")
-            cmd = ["npm", "install"]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=srv["path"],
-                stdout=open(log_path, "a", encoding='utf-8'),
-                stderr=subprocess.STDOUT
-            )
-            def wait_install():
-                proc.wait()
-                with open(log_path, "a", encoding='utf-8') as lf:
-                    lf.write("\n✅ تم!\n" if proc.returncode == 0 else "\n❌ فشل\n")
-            threading.Thread(target=wait_install, daemon=True).start()
-            return jsonify({"success": True, "message": "📦 بدأ تثبيت Node.js dependencies"})
-        except Exception as e:
-            return jsonify({"success": False, "message": str(e)})
-    
-    elif server_type == "PHP":
-        deps_file = os.path.join(srv["path"], "composer.json")
-        file_name = "composer.json"
-        if not os.path.exists(deps_file):
-            return jsonify({"success": False, "message": f"{file_name} غير موجود"})
-        try:
-            with open(log_path, "a", encoding='utf-8') as lf:
-                lf.write(f"\n{'='*50}\n📦 تثبيت PHP (composer)...\n{'='*50}\n")
-            cmd = ["composer", "install", "--no-dev", "--prefer-dist"]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=srv["path"],
-                stdout=open(log_path, "a", encoding='utf-8'),
-                stderr=subprocess.STDOUT
-            )
-            def wait_install():
-                proc.wait()
-                with open(log_path, "a", encoding='utf-8') as lf:
-                    lf.write("\n✅ تم!\n" if proc.returncode == 0 else "\n❌ فشل\n")
-            threading.Thread(target=wait_install, daemon=True).start()
-            return jsonify({"success": True, "message": "📦 بدأ تثبيت PHP dependencies"})
-        except Exception as e:
-            return jsonify({"success": False, "message": str(e)})
-    
-    else:
-        deps_file = os.path.join(srv["path"], "requirements.txt")
-        file_name = "requirements.txt"
-        if not os.path.exists(deps_file):
-            return jsonify({"success": False, "message": f"{file_name} غير موجود"})
-        try:
-            with open(log_path, "a", encoding='utf-8') as lf:
-                lf.write(f"\n{'='*50}\n📦 تثبيت Python...\n{'='*50}\n")
-            cmd = [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=srv["path"],
-                stdout=open(log_path, "a", encoding='utf-8'),
-                stderr=subprocess.STDOUT
-            )
-            def wait_install():
-                proc.wait()
-                with open(log_path, "a", encoding='utf-8') as lf:
-                    lf.write("\n✅ تم!\n" if proc.returncode == 0 else "\n❌ فشل\n")
-            threading.Thread(target=wait_install, daemon=True).start()
-            return jsonify({"success": True, "message": "📦 بدأ تثبيت Python dependencies"})
-        except Exception as e:
-            return jsonify({"success": False, "message": str(e)})
+            with open(log_path, "a", encoding="utf-8") as log:
+                auto_install_deps(srv["path"], server_type, log, strict=True)
+            _set_provision_state(srv, "ready", "اكتمل تثبيت المكتبات بنجاح")
+        except Exception as exc:
+            _set_provision_state(srv, "failed", str(exc))
+    threading.Thread(target=install_standard_deps, daemon=True).start()
+    return jsonify({"success": True, "queued": True, "message": "بدأ التثبيت؛ ستظهر النتيجة بعد اكتمال فحص المكتبات"}), 202
 
 # ============== API البوت ==============
 @app.route('/api/bot/verify', methods=['POST'])
@@ -2233,18 +3222,17 @@ def bot_server_action():
     if not srv or srv["owner"] != username:
         return jsonify({"success": False, "message": "غير مصرح"}), 403
     if action == "start":
-        if srv.get("status") == "Running":
-            return jsonify({"success": False, "message": "السيرفر يعمل بالفعل"})
         ok, msg = start_server_process(folder)
         return jsonify({"success": ok, "message": msg})
     elif action == "stop":
-        stop_server_process(folder)
-        return jsonify({"success": True, "message": "🛑 تم الإيقاف"})
+        ok = stop_server_process(folder)
+        return jsonify({"success": ok, "message": "🛑 تم الإيقاف" if ok else "تعذر إيقاف العملية"})
     elif action == "restart":
-        restart_server(folder)
-        return jsonify({"success": True, "message": "🔄 تم إعادة التشغيل"})
+        ok, msg = restart_server(folder)
+        return jsonify({"success": ok, "message": msg})
     elif action == "delete":
-        stop_server_process(folder)
+        if not stop_server_process(folder):
+            return jsonify({"success": False, "message": "تعذر إيقاف العملية؛ لم يتم حذف المشروع"}), 409
         if os.path.exists(srv["path"]):
             shutil.rmtree(srv["path"], ignore_errors=True)
         del db["servers"][folder]

@@ -943,6 +943,9 @@
                 <button class="create-server-btn" style="background:linear-gradient(135deg,#7c3aed,#a855f7);" onclick="document.getElementById('autoServerUpload').click()">
                     <i class="fas fa-cloud-arrow-up"></i> رفع ملف وتشغيله تلقائياً
                 </button>
+                <button class="create-server-btn" style="background:linear-gradient(135deg,#087f8c,#06b6d4);" onclick="openWebsiteHostModal()">
+                    <i class="fas fa-globe"></i> استضافة موقع
+                </button>
                 <input type="file" id="autoServerUpload" accept=".py,.zip,.js,.php" style="display:none" onchange="autoCreateServer(this.files[0])">
             </div>
         </div>
@@ -980,6 +983,7 @@
                 <button class="glow-btn" onclick="showCreateFileModal()" style="background:#2d7aff;"><i class="fas fa-file"></i> ملف جديد</button>
                 <button class="glow-btn" onclick="installPackages()" style="background:#2d7aff;"><i class="fas fa-cube"></i> تثبيت المكتبات</button>
                 <button class="glow-btn" onclick="showCreateFolderModal()" style="background:#2d7aff;"><i class="fas fa-folder-plus"></i> مجلد جديد</button>
+                <button class="glow-btn" id="clearAllFilesBtn" onclick="clearAllProjectFiles()" style="background:linear-gradient(135deg,#b91c1c,#ef4444);border:1px solid #fb7185;color:#fff;"><i class="fas fa-trash-alt"></i> حذف الكل</button>
             </div>
             <div class="files-list-wrap" id="filesList"></div>
         </div>
@@ -1054,6 +1058,29 @@
         <div style="margin-top: 20px;">
             <button class="btn-primary" style="width:100%;" onclick="createServerWithName()"><i class="fas fa-check"></i> إنشاء</button>
         </div>
+    </div>
+</div>
+
+<!-- مودال الاستضافة الذكية للمواقع -->
+<div id="websiteHostModal" class="modal">
+    <div class="modal-content" style="max-width:560px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:10px;">
+            <h3 style="color:#22d3ee;margin:0;"><i class="fas fa-globe"></i> استضافة موقع جديد</h3>
+            <button onclick="closeWebsiteHostModal()" style="background:none;border:0;color:#9ca3cf;font-size:1.2rem;">✕</button>
+        </div>
+        <div class="form-group">
+            <label>اسم الموقع</label>
+            <input type="text" id="websiteNameInput" maxlength="60" placeholder="مثال: موقعي الجديد" style="width:100%;padding:12px;background:#010409;border:1px solid #06b6d4;border-radius:16px;color:white;">
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0;">
+            <button class="glow-btn" onclick="chooseWebsiteZip()" style="background:#087f8c;color:white;"><i class="fas fa-file-zipper"></i> اختيار ملف ZIP</button>
+            <button class="glow-btn" onclick="chooseWebsiteFolder()" style="background:#155e75;color:white;"><i class="fas fa-folder-open"></i> اختيار مجلد الموقع</button>
+        </div>
+        <input type="file" id="websiteZipInput" accept=".zip,application/zip" style="display:none" onchange="uploadWebsiteProject('zip',this.files)">
+        <input type="file" id="websiteFolderInput" webkitdirectory directory multiple style="display:none" onchange="uploadWebsiteProject('folder',this.files)">
+        <div id="websiteProgress" style="display:none;padding:12px;border-radius:14px;background:rgba(6,182,212,.09);border:1px solid rgba(6,182,212,.3);color:#bae6fd;margin-top:12px;line-height:1.8;"></div>
+        <a id="websiteResultLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none;margin-top:14px;padding:12px;border-radius:14px;text-align:center;background:#064e3b;color:#a7f3d0;text-decoration:none;font-weight:800;">🌐 فتح الموقع بعد نجاح الفحص</a>
+        <p style="color:#9ca3cf;font-size:.78rem;line-height:1.8;margin:12px 0 0;">اختر ZIP أو مجلد الموقع. النظام يكتشف تلقائياً HTML أو Node.js أو Python أو PHP، ويثبت الاعتماديات ثم يفحص رابط الموقع قبل إعلان نجاح التشغيل.</p>
     </div>
 </div>
 
@@ -1236,23 +1263,142 @@
         }
     }
 
+    // ===== استضافة موقع كاملة: اسم ثم ZIP أو مجلد =====
+    function openWebsiteHostModal() {
+        document.getElementById('websiteNameInput').value = '';
+        document.getElementById('websiteProgress').style.display = 'none';
+        document.getElementById('websiteResultLink').style.display = 'none';
+        document.getElementById('websiteZipInput').value = '';
+        document.getElementById('websiteFolderInput').value = '';
+        document.getElementById('websiteHostModal').classList.add('active');
+    }
+    function closeWebsiteHostModal() { document.getElementById('websiteHostModal').classList.remove('active'); }
+    function chooseWebsiteZip() {
+        if(!document.getElementById('websiteNameInput').value.trim()) { showToast('اكتب اسم الموقع أولاً', 'error'); return; }
+        document.getElementById('websiteZipInput').click();
+    }
+    function chooseWebsiteFolder() {
+        if(!document.getElementById('websiteNameInput').value.trim()) { showToast('اكتب اسم الموقع أولاً', 'error'); return; }
+        document.getElementById('websiteFolderInput').click();
+    }
+    const websiteDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    async function uploadWebsiteProject(sourceType, selectedFiles) {
+        const files = Array.from(selectedFiles || []);
+        if(!files.length) return;
+        const name = document.getElementById('websiteNameInput').value.trim();
+        if(!name) { showToast('اكتب اسم الموقع أولاً', 'error'); return; }
+        const fd = new FormData();
+        fd.append('name', name);
+        if(sourceType === 'zip') {
+            if(!files[0].name.toLowerCase().endsWith('.zip')) { showToast('اختر ملف ZIP صالحاً', 'error'); return; }
+            fd.append('project_zip', files[0]);
+        } else {
+            for(const file of files) {
+                fd.append('files[]', file);
+                fd.append('paths[]', file.webkitRelativePath || file.name);
+            }
+        }
+        const progress = document.getElementById('websiteProgress');
+        const resultLink = document.getElementById('websiteResultLink');
+        progress.style.display = 'block';
+        resultLink.style.display = 'none';
+        progress.innerText = '⏳ جاري رفع المشروع وتحليل ملفاته...';
+        try {
+            const response = await fetch('/api/server/website-upload', {method:'POST', body:fd});
+            const data = await response.json().catch(()=>({success:false,message:'استجابة غير صالحة'}));
+            if(!response.ok || !data.success || !data.folder) throw new Error(data.message || 'فشل رفع الموقع');
+            progress.innerText = data.message || 'تم رفع المشروع؛ جارٍ إعداد الموقع...';
+            await loadServers();
+            const startedAt = Date.now();
+            while(Date.now() - startedAt < 15 * 60 * 1000) {
+                await websiteDelay(2000);
+                const statusResponse = await fetch(`/api/server/provision-status/${encodeURIComponent(data.folder)}`);
+                const status = await statusResponse.json().catch(()=>({success:false,message:'تعذر قراءة حالة التجهيز'}));
+                if(!statusResponse.ok || !status.success) throw new Error(status.message || 'تعذر متابعة حالة الموقع');
+                progress.innerText = `🔧 ${status.message || 'جاري تجهيز الموقع'}
+النوع المكتشف: ${status.runtime || data.runtime || 'جارٍ الكشف'}`;
+                if(status.status === 'running' && status.server_status === 'Running' && status.url) {
+                    resultLink.href = status.url;
+                    resultLink.style.display = 'block';
+                    progress.innerText = '✅ تم التثبيت والتشغيل، وتم اختبار استجابة الموقع بنجاح. رابطك جاهز أدناه.';
+                    showToast('✅ الموقع يعمل فعلياً وتم التحقق من رابط الفتح', 'success');
+                    loadServers();
+                    return;
+                }
+                if(status.status === 'failed') throw new Error(status.message || 'فشل تشغيل الموقع؛ افتح السجلات لمعرفة السبب');
+            }
+            throw new Error('انتهت مهلة الانتظار قبل اكتمال الفحص؛ افحص سجل الموقع من لوحة الملفات');
+        } catch(e) {
+            progress.innerText = `❌ ${e.message || 'فشل إعداد الموقع'}`;
+            showToast(e.message || 'فشل إعداد الموقع', 'error');
+            loadServers();
+        } finally {
+            document.getElementById('websiteZipInput').value = '';
+            document.getElementById('websiteFolderInput').value = '';
+        }
+    }
+
+    // ===== حذف جميع ملفات ومجلدات المشروع الحالي =====
+    async function clearAllProjectFiles() {
+        if(!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        const typed = window.prompt('تحذير: سيتم إيقاف المشروع وحذف كل ملف ومجلد داخله، بما فيها الملفات المخفية وبيئة المكتبات.\n\nاكتب العبارة التالية للتأكيد: حذف الكل');
+        if(typed !== 'حذف الكل') { showToast('تم إلغاء عملية الحذف', 'info'); return; }
+        const button = document.getElementById('clearAllFilesBtn');
+        if(button) button.disabled = true;
+        showToast('⏳ جاري إيقاف المشروع وتفريغ جميع الملفات والمجلدات...');
+        try {
+            const response = await fetch(`/api/files/clear/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({confirm:'DELETE_ALL_FILES'})
+            });
+            const data = await response.json().catch(()=>({success:false,message:'استجابة غير صالحة'}));
+            if(!response.ok || !data.success || (data.remaining && data.remaining.length)) {
+                throw new Error(data.message || 'لم يتم تفريغ المشروع بالكامل');
+            }
+            currentServer.status = 'Stopped';
+            currentServer.type = 'Python';
+            currentServer.startup_file = '';
+            await loadFiles();
+            await loadServers();
+            showToast(data.message || 'تم حذف كل الملفات والمجلدات والتحقق من خلو المشروع', 'success');
+        } catch(e) {
+            showToast(e.message || 'فشل حذف الكل؛ لم يتم إظهار نجاح وهمي', 'error');
+            await loadFiles();
+        } finally {
+            if(button) button.disabled = false;
+        }
+    }
+
     // ===== رفع ملف وإنشاء سيرفر تلقائياً =====
     async function autoCreateServer(file) {
         if (!file) return;
         const fd = new FormData();
         fd.append('file', file);
-        showToast('⏳ جاري إنشاء السيرفر ورفع الملف وتثبيت المكتبات...', 'info');
+        showToast('⏳ جاري رفع المشروع وفحص المكتبات...', 'info');
         try {
             const r = await fetch('/api/server/auto-upload', { method:'POST', body:fd });
             const d = await r.json();
-            if (d.success) {
-                showToast(d.message || '✅ تم إنشاء السيرفر تلقائياً', 'success');
-                await loadServers();
-            } else {
-                showToast(d.message || 'فشل إنشاء السيرفر', 'error');
+            if (!r.ok || !d.success || !d.folder) throw new Error(d.message || 'فشل إنشاء المشروع');
+            showToast('تم الرفع؛ جاري اختبار التشغيل الحقيقي...', 'info');
+            await loadServers();
+            const startedAt = Date.now();
+            while(Date.now() - startedAt < 15 * 60 * 1000) {
+                await websiteDelay(2000);
+                const sr = await fetch(`/api/server/provision-status/${encodeURIComponent(d.folder)}`);
+                const sd = await sr.json().catch(()=>({success:false,message:'تعذر قراءة حالة التشغيل'}));
+                if(!sr.ok || !sd.success) throw new Error(sd.message || 'تعذر متابعة التشغيل');
+                if(sd.status === 'running' && sd.server_status === 'Running') {
+                    showToast('✅ تم التشغيل والتحقق من بقاء العملية', 'success');
+                    await loadServers();
+                    return;
+                }
+                if(sd.status === 'failed') throw new Error(sd.message || 'فشل التشغيل؛ راجع سجل الأخطاء');
             }
+            throw new Error('لم يكتمل فحص التشغيل خلال المهلة المحددة؛ راجع السجلات');
         } catch (e) {
-            showToast('خطأ في الاتصال بالسيرفر', 'error');
+            showToast(e.message || 'فشل التشغيل', 'error');
+            await loadServers();
         } finally {
             document.getElementById('autoServerUpload').value = '';
         }
@@ -1311,8 +1457,8 @@
             grid.innerHTML = '';
             
             // تعريف أيقونات وأنواع السيرفرات بشكل صحيح
-            const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨' };
-            const typeClasses = { 'Python': 'badge-python', 'PHP': 'badge-php', 'Node.js': 'badge-node' };
+            const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨', 'Website': '🌐' };
+            const typeClasses = { 'Python': 'badge-python', 'PHP': 'badge-php', 'Node.js': 'badge-node', 'Website': 'badge-node' };
             
             d.servers.forEach(s => {
                 // استخدم s.type مباشرة من الـ API
@@ -1429,7 +1575,7 @@
         document.getElementById('planDetails').innerText = s.plan === 'free' ? 'مجاني' : s.plan;
         
         // عرض نوع السيرفر في التفاصيل
-        const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨' };
+        const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨', 'Website': '🌐' };
         const typeIcon = typeIcons[s.type] || '📦';
         const typeName = s.type || 'Python';
         document.getElementById('serverTypeBadge').innerHTML = `${typeIcon} ${typeName} | ${escapeHtml(s.title)}`;
@@ -1740,7 +1886,7 @@
         const files = await r.json(); 
         const type = currentServer.type || 'Python';
         // تحديد الامتدادات حسب نوع السيرفر
-        const extensions = type === 'Node.js' ? ['.js'] : type === 'PHP' ? ['.php'] : ['.py'];
+        const extensions = type === 'Website' ? [] : type === 'Node.js' ? ['.js'] : type === 'PHP' ? ['.php'] : ['.py'];
         const startupFiles = files.filter(f=> extensions.some(ext => f.name.endsWith(ext)) && !f.is_dir); 
         const select = document.getElementById('startupFileSelect'); 
         if(select) select.innerHTML = '<option value="">-- اختر ملف التشغيل --</option>'+startupFiles.map(f=>`<option value="${f.name}" ${currentServer.startup_file===f.name?'selected':''}>${f.name}</option>`).join(''); 
