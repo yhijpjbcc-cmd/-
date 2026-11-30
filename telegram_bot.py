@@ -13,12 +13,12 @@ from telegram.ext import (
 )
 
 # ========== إعدادات البوت ==========
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8622967846:AAH-lVG2etuNCDctKn_y-s81_qKF3IBvBIM")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "@sjsjjskbbot")
-API_BASE_URL = os.environ.get("API_BASE_URL", "").strip().rstrip("/")
+API_BASE_URL = os.environ.get("API_BASE_URL", "https://skkbsmdh.up.railway.app")
 
 # إيدي الأدمن على تليجرام
-ADMIN_TELEGRAM_IDS = [int(x.strip()) for x in os.environ.get("ADMIN_TELEGRAM_IDS", "8394089237").split(",") if x.strip().isdigit()]
+ADMIN_TELEGRAM_IDS = [8394089237]
 
 # معلومات المطور
 DEVELOPER_INFO = "🛠 طُوِّر بواسطة: *مزاجي*\n📬 تواصل: @zzmmkj"
@@ -39,26 +39,25 @@ DEVELOPER_INFO = "🛠 طُوِّر بواسطة: *مزاجي*\n📬 تواصل:
 #  API Helper
 # ─────────────────────────────────────────────────
 def api_request(endpoint, method="GET", data=None, params=None, api_key=None):
-    if not API_BASE_URL:
-        return {"success": False, "message": "API_BASE_URL غير مضبوط في متغيرات بيئة البوت"}
     url = f"{API_BASE_URL}{endpoint}"
-    headers = {"X-API-Key": api_key} if api_key else {}
     try:
         if method == "GET":
-            resp = requests.get(url, params=dict(params or {}), headers=headers, timeout=30)
+            p = dict(params or {})
+            if api_key:
+                p["api_key"] = api_key
+            resp = requests.get(url, params=p, timeout=30)
         else:
             d = dict(data or {})
-            # Keep body-based authentication for older bot API endpoints; header is used too.
             if api_key and "api_key" not in d:
                 d["api_key"] = api_key
-            resp = requests.post(url, json=d, headers=headers, timeout=30)
+            resp = requests.post(url, json=d, timeout=30)
         return resp.json() if resp.ok else {"success": False, "message": f"HTTP {resp.status_code}"}
     except Exception as e:
         return {"success": False, "message": str(e)}
 
 
 def is_admin_tg(update: Update) -> bool:
-    return bool(update.effective_chat and update.effective_chat.id in ADMIN_TELEGRAM_IDS)
+    return update.effective_chat.id in ADMIN_TELEGRAM_IDS
 
 
 # ─────────────────────────────────────────────────
@@ -487,7 +486,7 @@ async def admin_delete_user_confirm(update: Update, context: ContextTypes.DEFAUL
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    metrics = api_request("/api/system/metrics", api_key=context.user_data.get("api_key"))
+    metrics = api_request("/api/system/metrics")
     cpu = metrics.get("cpu", "?") if metrics else "?"
     ram = metrics.get("memory", "?") if metrics else "?"
     disk = metrics.get("disk", "?") if metrics else "?"
@@ -978,6 +977,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN is missing. Set it in the hosting environment variables.")
     main()

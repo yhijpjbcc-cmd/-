@@ -5,7 +5,6 @@
 """
 
 import sys
-import os
 import logging
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
@@ -71,9 +70,9 @@ def run_bot(token: str, bot_name: str) -> None:
         logger.error(f"❌ خطأ في تشغيل البوت {bot_name}: {str(e)}")
 
 if __name__ == "__main__":
-    token = os.environ.get("BOT_TOKEN", "").strip() or (sys.argv[1] if len(sys.argv) > 1 else "")
-    if not token:
-        print("❌ BOT_TOKEN غير مضبوط. أضفه إلى متغيرات البيئة.")
-        sys.exit(2)
+    if len(sys.argv) < 2:
+        print("استخدام: python telegram_bot_runner.py <TOKEN> [BOT_NAME]")
+        sys.exit(1)
+    token = sys.argv[1]
     bot_name = sys.argv[2] if len(sys.argv) > 2 else "mazagi_host_bot"
     run_bot(token, bot_name)

@@ -93,73 +93,6 @@
         .filter-btn:hover { background: rgba(255,255,255,0.1); }
         .php-output-box { background: #010409; border-radius: 16px; padding: 16px; border: 1px solid rgba(45,122,255,0.3); white-space: pre-wrap; font-family: monospace; color: #b0f0b0; min-height: 100px; max-height: 400px; overflow-y: auto; direction: ltr; text-align: left; margin-top: 12px; }
         @media (max-width: 768px) { .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; } .form-row { grid-template-columns: 1fr; } .tabs-container { flex-direction: column; } .tab-btn { justify-content: center; } }
-
-        /* Mobile-first admin tables: keep action controls visible without horizontal scrolling. */
-        @media (max-width: 700px) {
-            #usersTab .card, #serversTab .card, #requestsTab .card, #phpTab .card { overflow: visible; }
-            #usersTab .data-table, #serversTab .data-table, #requestsTab .data-table, #phpTab .data-table {
-                display: block; width: 100%; min-width: 0; table-layout: auto; border-collapse: separate;
-            }
-            #usersTab .data-table thead, #serversTab .data-table thead,
-            #requestsTab .data-table thead, #phpTab .data-table thead { display: none; }
-            #usersTab .data-table tbody, #serversTab .data-table tbody,
-            #requestsTab .data-table tbody, #phpTab .data-table tbody { display: block; width: 100%; }
-            #usersTab .data-table tbody tr:not(:has(td[colspan])),
-            #serversTab .data-table tbody tr:not(:has(td[colspan])),
-            #requestsTab .data-table tbody tr:not(:has(td[colspan])),
-            #phpTab .data-table tbody tr:not(:has(td[colspan])) {
-                display: block; width: 100%; margin: 0 0 12px; padding: 10px 12px;
-                border: 1px solid rgba(45,122,255,.24); border-radius: 16px;
-                background: rgba(3,9,24,.58); overflow: visible;
-            }
-            #usersTab .data-table td, #serversTab .data-table td,
-            #requestsTab .data-table td, #phpTab .data-table td {
-                display: flex; align-items: center; justify-content: space-between;
-                flex-wrap: wrap; gap: 8px; width: 100%; min-width: 0;
-                padding: 9px 2px; border-bottom: 1px solid rgba(45,122,255,.10);
-                text-align: right; overflow-wrap: anywhere; white-space: normal;
-            }
-            #usersTab .data-table td:last-child, #serversTab .data-table td:last-child,
-            #requestsTab .data-table td:last-child, #phpTab .data-table td:last-child {
-                justify-content: flex-start; border-bottom: 0; padding-top: 12px;
-            }
-            #usersTab .data-table td:nth-child(1)::before { content: "المستخدم"; }
-            #usersTab .data-table td:nth-child(2)::before { content: "النوع"; }
-            #usersTab .data-table td:nth-child(3)::before { content: "الخطة"; }
-            #usersTab .data-table td:nth-child(4)::before { content: "السيرفرات"; }
-            #usersTab .data-table td:nth-child(5)::before { content: "الصلاحية"; }
-            #usersTab .data-table td:nth-child(6)::before { content: "تاريخ الإنشاء"; }
-            #usersTab .data-table td:nth-child(7)::before { content: "الإجراءات"; }
-            #serversTab .data-table td:nth-child(1)::before { content: "السيرفر"; }
-            #serversTab .data-table td:nth-child(2)::before { content: "المالك"; }
-            #serversTab .data-table td:nth-child(3)::before { content: "النوع"; }
-            #serversTab .data-table td:nth-child(4)::before { content: "الحالة"; }
-            #serversTab .data-table td:nth-child(5)::before { content: "تاريخ الإنشاء"; }
-            #serversTab .data-table td:nth-child(6)::before { content: "الإجراءات"; }
-            #requestsTab .data-table td:nth-child(1)::before { content: "المستخدم"; }
-            #requestsTab .data-table td:nth-child(2)::before { content: "تاريخ الطلب"; }
-            #requestsTab .data-table td:nth-child(3)::before { content: "تيليجرام"; }
-            #requestsTab .data-table td:nth-child(4)::before { content: "الإجراءات"; }
-            #phpTab .data-table td:nth-child(1)::before { content: "الملف"; }
-            #phpTab .data-table td:nth-child(2)::before { content: "الحجم"; }
-            #phpTab .data-table td:nth-child(3)::before { content: "تاريخ التعديل"; }
-            #phpTab .data-table td:nth-child(4)::before { content: "الإجراءات"; }
-            #usersTab .data-table td::before, #serversTab .data-table td::before,
-            #requestsTab .data-table td::before, #phpTab .data-table td::before {
-                color: #9ca3cf; font-size: .72rem; font-weight: 700; flex: 0 0 92px;
-            }
-            #usersTab .data-table td:last-child::before, #serversTab .data-table td:last-child::before,
-            #requestsTab .data-table td:last-child::before, #phpTab .data-table td:last-child::before { flex-basis: 100%; }
-            #usersTab .data-table tr:has(td[colspan]), #serversTab .data-table tr:has(td[colspan]),
-            #requestsTab .data-table tr:has(td[colspan]), #phpTab .data-table tr:has(td[colspan]) { display: block; width: 100%; }
-            #usersTab .data-table tr:has(td[colspan]) td, #serversTab .data-table tr:has(td[colspan]) td,
-            #requestsTab .data-table tr:has(td[colspan]) td, #phpTab .data-table tr:has(td[colspan]) td { display: block; }
-            #usersTab .data-table tr:has(td[colspan]) td::before, #serversTab .data-table tr:has(td[colspan]) td::before,
-            #requestsTab .data-table tr:has(td[colspan]) td::before, #phpTab .data-table tr:has(td[colspan]) td::before { content: none; }
-            .action-btn { min-width: 40px; min-height: 40px; border-radius: 10px; background: rgba(255,94,124,.10); }
-            #serversTab .data-table td:last-child button, #requestsTab .data-table td:last-child button,
-            #phpTab .data-table td:last-child button { min-height: 38px; margin: 3px; }
-        }
     </style>
 </head>
 <body>
@@ -287,21 +220,12 @@
     <!-- Servers Tab -->
     <div id="serversTab" class="tab-content">
         <div class="card">
-            <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-                <span><i class="fas fa-server"></i> جميع السيرفرات</span>
-                <span style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <button class="btn-primary" type="button" onclick="showCreateServerModal('Python')">+ Python</button>
-                    <button class="btn-primary" type="button" onclick="showCreateServerModal('Node.js')">+ Node.js</button>
-                    <button class="btn-primary" type="button" onclick="showCreateServerModal('PHP')">+ PHP</button>
-                    <button class="btn-primary" type="button" onclick="showCreateServerModal('Static Website')">+ موقع</button>
-                </span>
-            </div>
+            <div class="card-title"><i class="fas fa-server"></i> جميع السيرفرات</div>
             <div style="display:flex; gap:10px; margin-bottom:16px; flex-wrap:wrap;">
                 <button class="filter-btn active" data-filter="all" onclick="filterAdminServers('all')">الكل</button>
                 <button class="filter-btn" data-filter="Python" onclick="filterAdminServers('Python')"><i class="fab fa-python"></i> Python</button>
                 <button class="filter-btn" data-filter="PHP" onclick="filterAdminServers('PHP')"><i class="fab fa-php"></i> PHP</button>
                 <button class="filter-btn" data-filter="Node.js" onclick="filterAdminServers('Node.js')"><i class="fab fa-node-js"></i> Node.js</button>
-                <button class="filter-btn" data-filter="Static Website" onclick="filterAdminServers('Static Website')"><i class="fas fa-globe"></i> مواقع ثابتة</button>
             </div>
             <div class="search-box">
                 <i class="fas fa-search"></i>
@@ -460,7 +384,7 @@
             </div>
             <div class="form-row" style="margin-top: 20px;">
                 <div class="form-group">
-                    <label id="planFormTitle">إضافة خطة جديدة (اسم الخطة)</label>
+                    <label>إضافة خطة جديدة (اسم الخطة)</label>
                     <input type="text" id="newPlanName" placeholder="مثال: خطة ذهبية">
                 </div>
                 <div class="form-group">
@@ -471,7 +395,7 @@
             <div class="form-row">
                 <div class="form-group">
                     <label>المساحة (MB)</label>
-                    <input type="number" id="newPlanStorage" placeholder="500">
+                    <input type="number" id="newPlanStorage" placeholder="512000">
                 </div>
                 <div class="form-group">
                     <label>الرام (MB)</label>
@@ -488,8 +412,7 @@
                     <input type="number" id="newPlanMaxServers" placeholder="2">
                 </div>
             </div>
-            <button class="btn-primary" id="planSubmitBtn" onclick="addPlan()"><i class="fas fa-plus"></i> إضافة خطة جديدة</button>
-            <button class="btn-secondary" id="planCancelBtn" onclick="cancelEditPlan()" style="display:none; margin-right:8px;">إلغاء التعديل</button>
+            <button class="btn-primary" onclick="addPlan()"><i class="fas fa-plus"></i> إضافة خطة جديدة</button>
         </div>
     </div>
 </div>
@@ -537,18 +460,12 @@
     let usersChart = null;
     let serversChart = null;
     let adminServerFilter = 'all';
-    let adminPlans = {};
-    let editingPlanId = null;
 
     const showToast = (msg, type = 'info') => {
         const t = document.getElementById('toast');
-        if (!t) return;
-        const icon = document.createElement('i');
-        icon.className = `fas ${type === 'success' ? 'fa-check-circle' : type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}`;
-        t.replaceChildren(icon, document.createTextNode(` ${String(msg ?? '')}`));
+        t.innerHTML = `<i class="fas ${type === 'success' ? 'fa-check-circle' : type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}"></i> ${msg}`;
         t.style.display = 'block';
-        clearTimeout(showToast._timer);
-        showToast._timer = setTimeout(() => { t.style.display = 'none'; }, 3000);
+        setTimeout(() => t.style.display = 'none', 3000);
     };
 
     // ===== تبديل التبويبات =====
@@ -559,14 +476,12 @@
             btn.classList.add('active');
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             document.getElementById(tab + 'Tab').classList.add('active');
-            if (tab === 'dashboard') loadDashboard();
             if (tab === 'users') loadUsers();
             if (tab === 'servers') loadAllServers();
             if (tab === 'requests') loadPendingRequests();
             if (tab === 'analytics') loadAnalytics();
             if (tab === 'plans') loadPlans();
             if (tab === 'php') loadPHPFiles();
-            if (tab === 'settings') loadSettings();
         });
     });
 
@@ -584,9 +499,6 @@
         } else if (type === 'PHP') {
             label.innerHTML = '🐘 PHP';
             title.innerHTML = '<i class="fab fa-php"></i> إنشاء خادم PHP';
-        } else if (type === 'Static Website') {
-            label.innerHTML = '🌐 موقع ثابت';
-            title.innerHTML = '<i class="fas fa-globe"></i> إنشاء موقع HTML ثابت';
         } else {
             label.innerHTML = '🟨 Node.js';
             title.innerHTML = '<i class="fab fa-node-js"></i> إنشاء خادم Node.js';
@@ -647,25 +559,31 @@
     // ===== دوال تحميل البيانات =====
     async function loadDashboard() {
         try {
-            const response = await fetch('/api/admin/overview', { cache: 'no-store' });
-            const data = await response.json();
-            if (!response.ok || !data.success) throw new Error(data.message || `تعذر تحميل لوحة التحكم (${response.status})`);
-            document.getElementById('totalUsers').innerText = Number(data.total_users || 0);
-            document.getElementById('totalServers').innerText = Number(data.total_servers || 0);
-            document.getElementById('activeServers').innerText = Number(data.active_servers || 0);
-            document.getElementById('totalDisk').innerText = (Number(data.disk_used_mb || 0) / 1024).toFixed(2) + ' GB';
-            document.getElementById('lastUpdate').innerText = new Date().toLocaleTimeString('ar-SA');
-        } catch (error) {
-            showToast(error?.message || 'تعذر تحديث لوحة التحكم', 'error');
-        }
+            const res = await fetch('/api/admin/users');
+            const data = await res.json();
+            if (data.success) {
+                document.getElementById('totalUsers').innerText = data.users.length;
+                let totalServers = 0, activeServers = 0, totalDisk = 0;
+                for (const user of data.users) {
+                    const userServers = await fetch(`/api/servers?user=${user.username}`).then(r => r.json());
+                    if (userServers.servers) {
+                        totalServers += userServers.servers.length;
+                        activeServers += userServers.servers.filter(s => s.status === 'Running').length;
+                        totalDisk += userServers.stats?.disk_total || 0;
+                    }
+                }
+                document.getElementById('totalServers').innerText = totalServers;
+                document.getElementById('activeServers').innerText = activeServers;
+                document.getElementById('totalDisk').innerText = (totalDisk / 1024).toFixed(1) + ' GB';
+                document.getElementById('lastUpdate').innerText = new Date().toLocaleTimeString('ar-SA');
+            }
+        } catch (e) { console.log(e); }
     }
 
     async function loadUsers() {
         try {
             const res = await fetch('/api/admin/users');
-            if (!res.ok) throw new Error(`تعذر تحميل المستخدمين (${res.status})`);
             const data = await res.json();
-            if (!data.success || !Array.isArray(data.users)) throw new Error(data.message || 'قائمة المستخدمين غير صالحة');
             const list = document.getElementById('usersList');
             list.innerHTML = data.users.map(u => `
                 <tr>
@@ -676,7 +594,7 @@
                     <td>${u.expiry_days} يوم</td>
                     <td style="font-size:11px;">${(u.created_at || '').substring(0,10)}</td>
                     <td>
-                        ${u.username !== 'dont' ? `<button type="button" class="action-btn delete" data-admin-action="delete-user" data-username="${escapeHtml(u.username)}"><i class="fas fa-trash"></i></button>` : '<span style="color:#9ca3cf;">محمي</span>'}
+                        ${u.username !== 'dont' ? `<button class="action-btn delete" onclick="deleteUser('${escapeHtml(u.username)}')"><i class="fas fa-trash"></i></button>` : '<span style="color:#9ca3cf;">محمي</span>'}
                     </td>
                 </tr>
             `).join('');
@@ -686,24 +604,22 @@
                     r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none';
                 });
             };
-        } catch(e) { showToast(e?.message || 'خطأ في تحميل المستخدمين', 'error'); }
+        } catch(e) { showToast('خطأ في تحميل المستخدمين', 'error'); }
     }
 
     function filterAdminServers(type) {
         adminServerFilter = type;
-        document.querySelectorAll('#serversTab .filter-btn').forEach(b => {
-            const active = b.dataset.filter === type;
-            b.classList.toggle('active', active);
-            if (active) b.setAttribute('aria-pressed', 'true');
-            else b.setAttribute('aria-pressed', 'false');
-        });
-        const query = (document.getElementById('serverSearch')?.value || '').trim().toLowerCase();
+        document.querySelectorAll('#serversTab .filter-btn').forEach(b => b.classList.remove('active'));
+        document.querySelector(`#serversTab .filter-btn[data-filter="${type}"]`).classList.add('active');
+        
         const rows = document.querySelectorAll('#serversList tr');
         rows.forEach(row => {
             if (row.dataset.serverType) {
-                const matchesType = type === 'all' || row.dataset.serverType === type;
-                const matchesText = !query || row.textContent.toLowerCase().includes(query);
-                row.style.display = matchesType && matchesText ? '' : 'none';
+                if (type === 'all' || row.dataset.serverType === type) {
+                    row.style.display = '';
+                } else {
+                    row.style.display = 'none';
+                }
             }
         });
     }
@@ -712,47 +628,55 @@
         const tbody = document.getElementById('serversList');
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;">جاري التحميل...</td></tr>';
         try {
-            const response = await fetch('/api/admin/all-servers', { cache: 'no-store' });
-            const payload = await response.json();
-            if (!response.ok || !payload.success || !Array.isArray(payload.servers)) {
-                throw new Error(payload.message || `تعذر تحميل السيرفرات (${response.status})`);
+            const res = await fetch('/api/admin/users');
+            const data = await res.json();
+            let allServers = [];
+            for (const user of data.users) {
+                const serversRes = await fetch(`/api/admin/user-servers/${encodeURIComponent(user.username)}`);
+                const serversData = await serversRes.json();
+                if (serversData.servers) {
+                    serversData.servers.forEach(s => {
+                        allServers.push({ ...s, owner: user.username });
+                    });
+                }
             }
-            const allServers = payload.servers;
-            if (!allServers.length) {
+            if (allServers.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;">لا توجد سيرفرات</td></tr>';
                 return;
             }
-            const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨', 'Static Website': '🌐' };
-            const typeColors = { 'Python': 'badge-python', 'PHP': 'badge-php', 'Node.js': 'badge-node', 'Static Website': 'badge-node' };
-            tbody.innerHTML = allServers.map(server => {
-                const type = server.type || 'Python';
+            
+            // تعريف أيقونات وأنواع السيرفرات بشكل صحيح
+            const typeIcons = { 'Python': '🐍', 'PHP': '🐘', 'Node.js': '🟨' };
+            const typeColors = { 'Python': 'badge-python', 'PHP': 'badge-php', 'Node.js': 'badge-node' };
+            
+            tbody.innerHTML = allServers.map(s => {
+                const type = s.type || 'Python';
                 const icon = typeIcons[type] || '📦';
                 const typeClass = typeColors[type] || 'badge-python';
-                const folder = escapeHtml(server.folder || '');
-                const owner = escapeHtml(server.owner || '');
                 return `
-                    <tr data-server-type="${escapeHtml(type)}">
-                        <td>${escapeHtml(server.title || server.folder || '')}</td>
-                        <td>${owner}</td>
-                        <td><span class="badge ${typeClass}">${icon} ${escapeHtml(type)}</span></td>
-                        <td><span class="badge ${server.status === 'Running' ? 'badge-admin' : ''}" style="${server.status !== 'Running' ? 'background:#555;' : ''}">${server.status === 'Running' ? '🟢 نشط' : '⚫ متوقف'}</span></td>
-                        <td style="font-size:11px;">${escapeHtml((server.created_at || '').substring(0,10))}</td>
-                        <td><button type="button" class="btn-secondary" data-admin-action="open-server-files" data-folder="${folder}" data-owner="${owner}"><i class="fas fa-folder-open"></i> الملفات</button><button type="button" class="action-btn delete" data-admin-action="delete-server" data-folder="${folder}"><i class="fas fa-trash"></i></button></td>
+                    <tr data-server-type="${type}">
+                        <td>${escapeHtml(s.title)}</td>
+                        <td>${escapeHtml(s.owner)}</td>
+                        <td><span class="badge ${typeClass}">${icon} ${type}</span></td>
+                        <td><span class="badge ${s.status === 'Running' ? 'badge-admin' : ''}" style="${s.status !== 'Running' ? 'background:#555;' : ''}">${s.status === 'Running' ? '🟢 نشط' : '⚫ متوقف'}</span></td>
+                        <td style="font-size:11px;">${(s.created_at || '').substring(0,10)}</td>
+                        <td><button class="btn-secondary" onclick="openAdminFiles('${s.folder}', '${escapeHtml(s.owner)}')"><i class="fas fa-folder-open"></i> الملفات</button><button class="action-btn delete" onclick="deleteServer('${s.folder}')"><i class="fas fa-trash"></i></button></td>
                     </tr>
                 `;
             }).join('');
+            
+            // تطبيق الفلتر الحالي
             filterAdminServers(adminServerFilter);
+            
             document.getElementById('serverSearch').oninput = function() {
-                const query = this.value.toLowerCase();
-                tbody.querySelectorAll('tr[data-server-type]').forEach(row => {
-                    const matchesType = adminServerFilter === 'all' || row.dataset.serverType === adminServerFilter;
-                    row.style.display = matchesType && row.textContent.toLowerCase().includes(query) ? '' : 'none';
+                const q = this.value.toLowerCase();
+                tbody.querySelectorAll('tr').forEach(r => {
+                    if (r.dataset.serverType) {
+                        r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none';
+                    }
                 });
             };
-        } catch (error) {
-            tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:#ff5e7c;">${escapeHtml(error?.message || 'خطأ في التحميل')}</td></tr>`;
-            showToast(error?.message || 'تعذر تحميل السيرفرات', 'error');
-        }
+        } catch(e) { tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;">خطأ في التحميل</td></tr>'; }
     }
 
     async function loadPendingRequests() {
@@ -769,10 +693,10 @@
                         <td style="font-size:11px;">${(u.created_at || '').substring(0,10)}</td>
                         <td>${u.telegram_id ? '📱 ' + escapeHtml(u.telegram_id) : '❌ غير مرتبط'}</td>
                         <td>
-                            <button type="button" class="btn-success" style="padding:6px 16px; font-size:0.7rem;" data-admin-action="approve-user" data-username="${escapeHtml(u.username)}">
+                            <button class="btn-success" style="padding:6px 16px; font-size:0.7rem;" onclick="approveUser('${escapeHtml(u.username)}')">
                                 <i class="fas fa-check"></i> قبول
                             </button>
-                            <button type="button" class="btn-danger" style="padding:6px 16px; font-size:0.7rem;" data-admin-action="reject-user" data-username="${escapeHtml(u.username)}">
+                            <button class="btn-danger" style="padding:6px 16px; font-size:0.7rem;" onclick="rejectUser('${escapeHtml(u.username)}')">
                                 <i class="fas fa-times"></i> رفض
                             </button>
                         </td>
@@ -863,14 +787,14 @@
     async function deleteServer(folder) {
         if (!confirm(`حذف السيرفر نهائياً؟`)) return;
         try {
-            const res = await fetch(`/api/server/action/${encodeURIComponent(folder)}/delete`, { method: 'POST' });
+            const res = await fetch(`/api/server/action/${folder}/delete`, { method: 'POST' });
             const data = await res.json();
             if (data.success) {
                 showToast('🗑️ تم حذف السيرفر', 'success');
                 loadAllServers();
                 loadDashboard();
             } else {
-                showToast('❌ ' + (data.message || `فشل حذف السيرفر (${res.status})`), 'error');
+                showToast('❌ فشل الحذف', 'error');
             }
         } catch(e) { showToast('❌ خطأ', 'error'); }
     }
@@ -882,10 +806,6 @@
         const expiry_days = parseInt(document.getElementById('expiryDays').value) || 365;
         if (!username || !password) {
             showToast('⚠️ الرجاء إدخال جميع البيانات', 'error');
-            return;
-        }
-        if (password.length < 8) {
-            showToast('كلمة مرور المستخدم يجب أن تكون 8 أحرف على الأقل', 'error');
             return;
         }
         try {
@@ -913,7 +833,6 @@
             const res = await fetch('/api/plans');
             const data = await res.json();
             if (data.success) {
-                adminPlans = data.plans || {};
                 const container = document.getElementById('plansList');
                 container.innerHTML = '';
                 for (const [id, plan] of Object.entries(data.plans)) {
@@ -923,11 +842,11 @@
                     planDiv.innerHTML = `
                         <div style="font-weight:700;">${plan.name}</div>
                         <div>💰 ${plan.price === 0 ? 'مجاني' : plan.price + '$'}</div>
-                        <div>💾 ${(plan.storage / 1048576).toFixed(2)} GB</div>
+                        <div>💾 ${(plan.storage / 1024).toFixed(0)} GB</div>
                         <div>🧠 ${plan.ram} MB</div>
                         <div>🖥 ${plan.cpu} نواة</div>
                         <div>📦 حد أقصى: ${plan.max_servers} سيرفر</div>
-                        ${id !== 'free' ? `<button type="button" class="btn-secondary" style="margin-top:8px;" data-admin-action="edit-plan" data-plan-id="${escapeHtml(id)}">تعديل</button>` : ''}
+                        ${id !== 'free' ? `<button class="btn-secondary" style="margin-top:8px;" onclick="editPlan('${id}')">تعديل</button>` : ''}
                     `;
                     container.appendChild(planDiv);
                 }
@@ -937,148 +856,80 @@
 
     async function addPlan() {
         const name = document.getElementById('newPlanName').value.trim();
-        const price = Number(document.getElementById('newPlanPrice').value);
-        const storageMb = Number(document.getElementById('newPlanStorage').value);
-        const storage = Math.round(storageMb * 1024); // Store plan space internally as KiB.
-        const ram = Number(document.getElementById('newPlanRam').value);
-        const cpu = Number(document.getElementById('newPlanCpu').value);
-        const max_servers = Number(document.getElementById('newPlanMaxServers').value);
-        if (!name || !Number.isFinite(price) || price < 0 || !Number.isFinite(storage) || storage <= 0 ||
-            !Number.isFinite(ram) || ram <= 0 || !Number.isFinite(cpu) || cpu <= 0 ||
-            !Number.isInteger(max_servers) || max_servers <= 0) {
-            showToast('أدخل جميع بيانات الخطة بأرقام صحيحة', 'error');
+        const price = parseInt(document.getElementById('newPlanPrice').value) || 0;
+        const storage = parseInt(document.getElementById('newPlanStorage').value) || 512000;
+        const ram = parseInt(document.getElementById('newPlanRam').value) || 256;
+        const cpu = parseFloat(document.getElementById('newPlanCpu').value) || 0.5;
+        const max_servers = parseInt(document.getElementById('newPlanMaxServers').value) || 2;
+        
+        if (!name) {
+            showToast('⚠️ الرجاء إدخال اسم الخطة', 'error');
             return;
         }
-        const editing = Boolean(editingPlanId);
-        const payload = { name, price, storage, ram, cpu, max_servers };
-        const endpoint = editing ? '/api/admin/update-plan' : '/api/admin/add-plan';
-        if (editing) payload.id = editingPlanId;
+        
         try {
-            const res = await fetch(endpoint, {
+            const res = await fetch('/api/admin/add-plan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: JSON.stringify({ name, price, storage, ram, cpu, max_servers })
             });
             const data = await res.json();
-            if (res.ok && data.success) {
-                showToast(editing ? 'تم تحديث الخطة بنجاح' : 'تمت إضافة الخطة بنجاح', 'success');
-                cancelEditPlan();
-                await loadPlans();
+            if (data.success) {
+                showToast('✅ تم إضافة الخطة', 'success');
+                loadPlans();
+                document.getElementById('newPlanName').value = '';
+                document.getElementById('newPlanPrice').value = '';
+                document.getElementById('newPlanStorage').value = '';
+                document.getElementById('newPlanRam').value = '';
+                document.getElementById('newPlanCpu').value = '';
+                document.getElementById('newPlanMaxServers').value = '';
             } else {
-                showToast(data.message || 'تعذر حفظ الخطة', 'error');
+                showToast('❌ ' + (data.message || 'فشل الإضافة'), 'error');
             }
-        } catch(e) { showToast('خطأ في الاتصال أثناء حفظ الخطة', 'error'); }
+        } catch(e) { showToast('❌ خطأ', 'error'); }
     }
 
     function editPlan(id) {
-        const plan = adminPlans[id];
-        if (!plan || id === 'free') return;
-        editingPlanId = id;
-        document.getElementById('newPlanName').value = plan.name || '';
-        document.getElementById('newPlanPrice').value = plan.price ?? 0;
-        document.getElementById('newPlanStorage').value = Math.round(Number(plan.storage || 0) / 1024);
-        document.getElementById('newPlanRam').value = plan.ram ?? 256;
-        document.getElementById('newPlanCpu').value = plan.cpu ?? 0.5;
-        document.getElementById('newPlanMaxServers').value = plan.max_servers ?? 2;
-        document.getElementById('planFormTitle').textContent = 'تعديل الخطة: ' + (plan.name || id);
-        document.getElementById('planSubmitBtn').innerHTML = '<i class="fas fa-save"></i> حفظ التعديلات';
-        document.getElementById('planCancelBtn').style.display = 'inline-block';
-        document.getElementById('newPlanName').scrollIntoView({behavior:'smooth', block:'center'});
+        showToast('⚠️ ميزة التعديل قيد التطوير', 'error');
     }
 
-    function cancelEditPlan() {
-        editingPlanId = null;
-        ['newPlanName','newPlanPrice','newPlanStorage','newPlanRam','newPlanCpu','newPlanMaxServers'].forEach(id => {
-            const el = document.getElementById(id); if (el) el.value = '';
-        });
-        const title = document.getElementById('planFormTitle');
-        if (title) title.textContent = 'إضافة خطة جديدة (اسم الخطة)';
-        const submit = document.getElementById('planSubmitBtn');
-        if (submit) submit.innerHTML = '<i class="fas fa-plus"></i> إضافة خطة جديدة';
-        const cancel = document.getElementById('planCancelBtn');
-        if (cancel) cancel.style.display = 'none';
-    }
-
-    async function loadSettings() {
-        try {
-            const response = await fetch('/api/admin/settings');
-            const data = await response.json();
-            if (!data.success) return;
-            const settings = data.settings || {};
-            document.getElementById('siteName').value = settings.site_name ?? 'مزاجي';
-            document.getElementById('globalMaxServers').value = settings.global_max_servers ?? 2;
-            document.getElementById('maxFileSize').value = settings.max_file_size_mb ?? 100;
-            document.getElementById('registrationStatus').value = settings.registration_status ?? 'open';
-        } catch (error) { showToast('تعذر تحميل إعدادات النظام', 'error'); }
-    }
-
-    async function saveSettings() {
-        const payload = {
-            site_name: document.getElementById('siteName').value.trim(),
-            global_max_servers: Number(document.getElementById('globalMaxServers').value),
-            max_file_size_mb: Number(document.getElementById('maxFileSize').value),
-            registration_status: document.getElementById('registrationStatus').value
-        };
-        try {
-            const response = await fetch('/api/admin/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-            const data = await response.json();
-            showToast(data.message || (data.success ? 'تم الحفظ' : 'تعذر الحفظ'), data.success ? 'success' : 'error');
-        } catch (error) { showToast('خطأ في الاتصال أثناء حفظ الإعدادات', 'error'); }
+    function saveSettings() {
+        showToast('✅ تم حفظ الإعدادات (محاكاة)', 'success');
     }
 
     async function updateAdminPassword() {
-        const input = document.getElementById('newAdminPass');
-        const newPass = input.value;
-        if (!newPass || newPass.length < 8) {
-            showToast('كلمة المرور يجب أن تكون 8 أحرف على الأقل', 'error');
+        const newPass = document.getElementById('newAdminPass').value.trim();
+        if (!newPass || newPass.length < 4) {
+            showToast('⚠️ كلمة المرور قصيرة جداً', 'error');
             return;
         }
-        try {
-            const response = await fetch('/api/admin/change-password', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:newPass})});
-            const data = await response.json();
-            showToast(data.message || (data.success ? 'تم التحديث' : 'تعذر التحديث'), data.success ? 'success' : 'error');
-            if (data.success) input.value = '';
-        } catch (error) { showToast('خطأ في الاتصال أثناء تحديث كلمة المرور', 'error'); }
+        showToast('⚠️ هذه الميزة قيد التطوير. قم بتغييرها يدوياً في ملف app.py', 'error');
     }
 
     // ===== دوال التحليلات =====
     async function loadAnalytics() {
         try {
-            const [metricsResponse, analyticsResponse] = await Promise.all([
-                fetch('/api/system/metrics'), fetch('/api/admin/analytics')
-            ]);
-            const metrics = await metricsResponse.json();
-            const analytics = await analyticsResponse.json();
-            if (metricsResponse.ok && metrics.success !== false) {
-                document.getElementById('cpuStat').innerText = Number(metrics.cpu || 0).toFixed(1) + '%';
-                document.getElementById('cpuProgress').style.width = Math.max(0, Math.min(100, Number(metrics.cpu || 0))) + '%';
-                document.getElementById('ramStat').innerText = Number(metrics.memory || 0).toFixed(1) + '%';
-                document.getElementById('ramProgress').style.width = Math.max(0, Math.min(100, Number(metrics.memory || 0))) + '%';
-            }
-            if (!analyticsResponse.ok || !analytics.success) throw new Error(analytics.message || 'تعذر تحميل التحليلات');
-            if (typeof Chart === 'undefined') {
-                const userCanvas = document.getElementById('userGrowthChart');
-                const serverCanvas = document.getElementById('serversGrowthChart');
-                if (userCanvas?.parentElement) userCanvas.parentElement.textContent = 'تعذر تحميل مكتبة الرسوم البيانية؛ تحقق من اتصال المتصفح بالإنترنت.';
-                if (serverCanvas?.parentElement) serverCanvas.parentElement.textContent = 'تعذر تحميل مكتبة الرسوم البيانية؛ تحقق من اتصال المتصفح بالإنترنت.';
-                return;
-            }
-            if (usersChart) usersChart.destroy();
-            if (serversChart) serversChart.destroy();
-            const labels = analytics.labels || [];
-            const userCanvas = document.getElementById('userGrowthChart');
-            const serverCanvas = document.getElementById('serversGrowthChart');
-            if (userCanvas) usersChart = new Chart(userCanvas.getContext('2d'), {
-                type: 'line',
-                data: { labels, datasets: [{ label: 'المستخدمون الجدد', data: analytics.users || [], borderColor: '#2d7aff', backgroundColor: 'rgba(45,122,255,0.1)', fill: true }] },
-                options: { responsive: true, maintainAspectRatio: true }
-            });
-            if (serverCanvas) serversChart = new Chart(serverCanvas.getContext('2d'), {
-                type: 'bar',
-                data: { labels, datasets: [{ label: 'السيرفرات الجديدة', data: analytics.servers || [], backgroundColor: '#2d7aff' }] },
-                options: { responsive: true, maintainAspectRatio: true }
-            });
-        } catch (error) { console.error('Analytics load failed', error); }
+            const metrics = await fetch('/api/system/metrics').then(r => r.json());
+            document.getElementById('cpuStat').innerText = metrics.cpu + '%';
+            document.getElementById('cpuProgress').style.width = metrics.cpu + '%';
+            document.getElementById('ramStat').innerText = metrics.memory + '%';
+            document.getElementById('ramProgress').style.width = metrics.memory + '%';
+        } catch(e) {}
+        
+        if (usersChart) usersChart.destroy();
+        if (serversChart) serversChart.destroy();
+        const ctx1 = document.getElementById('userGrowthChart').getContext('2d');
+        const ctx2 = document.getElementById('serversGrowthChart').getContext('2d');
+        usersChart = new Chart(ctx1, {
+            type: 'line',
+            data: { labels: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو'], datasets: [{ label: 'المستخدمين', data: [2, 4, 7, 10, 15, 20], borderColor: '#2d7aff', backgroundColor: 'rgba(45,122,255,0.1)', fill: true }] },
+            options: { responsive: true, maintainAspectRatio: true }
+        });
+        serversChart = new Chart(ctx2, {
+            type: 'bar',
+            data: { labels: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو'], datasets: [{ label: 'السيرفرات', data: [1, 3, 5, 8, 12, 18], backgroundColor: '#2d7aff' }] },
+            options: { responsive: true, maintainAspectRatio: true }
+        });
     }
 
     // ===== دوال PHP =====
@@ -1184,13 +1035,13 @@
                         <td>${(f.size/1024).toFixed(1)} KB</td>
                         <td style="font-size:11px;">${f.modified}</td>
                         <td>
-                            <button type="button" class="btn-success" style="padding:4px 12px; font-size:0.7rem;" data-admin-action="run-php-file" data-filename="${escapeHtml(f.name)}">
+                            <button class="btn-success" style="padding:4px 12px; font-size:0.7rem;" onclick="runPHPFile('${escapeHtml(f.name)}')">
                                 <i class="fas fa-play"></i> تشغيل
                             </button>
-                            <button type="button" class="btn-secondary" style="padding:4px 12px; font-size:0.7rem;" data-admin-action="edit-php-file" data-filename="${escapeHtml(f.name)}">
+                            <button class="btn-secondary" style="padding:4px 12px; font-size:0.7rem;" onclick="editPHPFile('${escapeHtml(f.name)}')">
                                 <i class="fas fa-edit"></i> تعديل
                             </button>
-                            <button type="button" class="btn-danger" style="padding:4px 12px; font-size:0.7rem;" data-admin-action="delete-php-file" data-filename="${escapeHtml(f.name)}">
+                            <button class="btn-danger" style="padding:4px 12px; font-size:0.7rem;" onclick="deletePHPFile('${escapeHtml(f.name)}')">
                                 <i class="fas fa-trash"></i> حذف
                             </button>
                         </td>
@@ -1285,20 +1136,18 @@
     }
 
     // ===== دوال عامة =====
-    async function logout() {
-        try { await fetch('/api/logout', { method: 'POST' }); } catch (_) {}
-        window.location.href = '/login';
+    function logout() {
+        fetch('/api/logout', { method: 'POST' }).then(() => window.location.href = '/login');
     }
 
     function escapeHtml(s) {
-        return String(s).replace(/[&<>\"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[m]));
+        return String(s).replace(/[&<>]/g, m => m === '&' ? '&amp;' : m === '<' ? '&lt;' : '&gt;');
     }
 
     // ===== بدء التشغيل =====
     loadDashboard();
     loadUsers();
     loadAnalytics();
-    loadSettings();
     loadPendingRequests();
     loadPHPFiles();
     setInterval(() => { loadDashboard(); loadAnalytics(); }, 30000);
@@ -1313,44 +1162,11 @@
     function closeAdminFiles(){ document.getElementById('adminFilesModal').classList.remove('active'); adminFilesFolder=null; }
     async function loadAdminFiles(){
         const box=document.getElementById('adminFilesList'); box.innerHTML='<div style="padding:20px;text-align:center">جاري تحميل الملفات...</div>';
-        try {
-            const r = await fetch(`/api/admin/server-files/${encodeURIComponent(adminFilesFolder)}`);
-            const d = await r.json();
-            if (!d.success) { box.innerHTML = `<div style="padding:20px;color:#ff5e7c">${escapeHtml(d.message || 'فشل')}</div>`; return; }
-            if (!d.files.length) { box.innerHTML = '<div style="padding:20px;text-align:center;color:#9ca3cf">لا توجد ملفات</div>'; return; }
-            box.innerHTML = d.files.map(f => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px;border-bottom:1px solid rgba(255,255,255,.08);flex-wrap:wrap"><span style="word-break:break-all">📄 ${escapeHtml(f.name)}</span><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn-success" data-admin-action="download-admin-file" data-filename="${escapeHtml(f.name)}"><i class="fas fa-download"></i> سحب الملف</button><button type="button" class="btn-danger" data-admin-action="delete-admin-file" data-filename="${escapeHtml(f.name)}"><i class="fas fa-trash"></i> حذف</button></div></div>`).join('');
-        } catch (e) { box.innerHTML = '<div style="padding:20px;color:#ff5e7c">خطأ في الاتصال</div>'; }
+        try{ const r=await fetch(`/api/admin/server-files/${encodeURIComponent(adminFilesFolder)}`); const d=await r.json(); if(!d.success){box.innerHTML=`<div style="padding:20px;color:#ff5e7c">${escapeHtml(d.message||'فشل')}</div>`;return;} if(!d.files.length){box.innerHTML='<div style="padding:20px;text-align:center;color:#9ca3cf">لا توجد ملفات</div>';return;} box.innerHTML=d.files.map(f=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px;border-bottom:1px solid rgba(255,255,255,.08);flex-wrap:wrap"><span style="word-break:break-all">📄 ${escapeHtml(f.name)}</span><div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn-success" onclick="downloadAdminFile(${JSON.stringify(f.name)})"><i class="fas fa-download"></i> سحب الملف</button><button class="btn-danger" onclick="deleteAdminFile(${JSON.stringify(f.name)})"><i class="fas fa-trash"></i> حذف</button></div></div>`).join(''); }catch(e){box.innerHTML='<div style="padding:20px;color:#ff5e7c">خطأ في الاتصال</div>'; }
     }
     function downloadAdminFile(name){ window.location.href=`/api/admin/file/download/${encodeURIComponent(adminFilesFolder)}/${encodeURIComponent(name)}`; }
     async function deleteAdminFile(name){ if(!confirm(`حذف الملف ${name} نهائياً؟`)) return; try { const r=await fetch(`/api/admin/file/delete/${encodeURIComponent(adminFilesFolder)}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name})}); const d=await r.json(); alert(d.message||"تم"); if(d.success) loadAdminFiles(); } catch(e){ alert("خطأ في الاتصال"); } }
     function downloadAdminAll(){ if(adminFilesFolder) window.location.href=`/api/admin/server/download-all/${encodeURIComponent(adminFilesFolder)}`; }
-
-    // Delegated handlers keep dynamic table/list buttons working after innerHTML refreshes.
-    document.addEventListener('click', (event) => {
-        const button = event.target.closest('[data-admin-action]');
-        if (!button) return;
-        event.preventDefault();
-        const action = button.dataset.adminAction;
-        const username = button.dataset.username || '';
-        const folder = button.dataset.folder || '';
-        const filename = button.dataset.filename || '';
-        try {
-            if (action === 'delete-user') deleteUser(username);
-            else if (action === 'open-server-files') openAdminFiles(folder, button.dataset.owner || '');
-            else if (action === 'delete-server') deleteServer(folder);
-            else if (action === 'approve-user') approveUser(username);
-            else if (action === 'reject-user') rejectUser(username);
-            else if (action === 'edit-plan') editPlan(button.dataset.planId || '');
-            else if (action === 'run-php-file') runPHPFile(filename);
-            else if (action === 'edit-php-file') editPHPFile(filename);
-            else if (action === 'delete-php-file') deletePHPFile(filename);
-            else if (action === 'download-admin-file') downloadAdminFile(filename);
-            else if (action === 'delete-admin-file') deleteAdminFile(filename);
-        } catch (error) {
-            showToast(error?.message || 'تعذر تنفيذ الزر', 'error');
-        }
-    });
-
 </script>
 
 <div id="adminFilesModal" class="modal"><div class="modal-content" style="max-width:900px"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:15px"><h3 id="adminFilesTitle">ملفات السيرفر</h3><button class="btn-secondary" onclick="closeAdminFiles()">رجوع / إغلاق</button></div><div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:15px"><button class="btn-primary" onclick="downloadAdminAll()"><i class="fas fa-file-zipper"></i> سحب كل الملفات ZIP</button></div><div id="adminFilesList" style="max-height:55vh;overflow:auto"></div></div></div>

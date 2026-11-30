@@ -1,1 +1,1 @@
-web: python railway_start.py
+web: gunicorn app:app --workers 1 --threads 4 --timeout 120
