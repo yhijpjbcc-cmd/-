@@ -1,66 +1,70 @@
-"""Railway-safe launcher for the Mazaji ASGI application.
+#!/usr/bin/env python3
+"""Railway entry point for the Mazaji Flask (WSGI) application.
 
-Reads PORT from the process environment in Python rather than relying on
-shell expansion in Procfile / Docker exec-form commands.
+This project uses Flask, so it must be served by a WSGI server such as
+Gunicorn. Do not launch it through Uvicorn as an ASGI application.
 """
-from __future__ import annotations
 
 import os
 import sys
-
-
-def resolve_port(value: str | None = None) -> int:
-    raw = (os.environ.get("PORT") if value is None else value) or "8080"
-    try:
-        port = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"Invalid PORT value {raw!r}; Railway PORT must be an integer. "
-            "Remove quotes or shell expressions from PORT settings."
-        ) from exc
-    if not 1 <= port <= 65535:
-        raise ValueError(f"PORT must be between 1 and 65535; received {port}.")
-    return port
-
-
-def _preserve_docker_entrypoint() -> None:
-    """Re-enter the image's permission-drop script if Railway overrides ENTRYPOINT.
-
-    Railway Start Command overrides for Docker images can bypass the Dockerfile
-    ENTRYPOINT. If this launcher is invoked as root inside our image, route it
-    through docker-entrypoint.sh once so /data ownership is prepared and the app
-    runs as the unprivileged mazagi account.
-    """
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        entrypoint = "/usr/local/bin/docker-entrypoint.sh"
-        if os.path.isfile(entrypoint):
-            args = [entrypoint, sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
-            os.execv(entrypoint, args)
+from pathlib import Path
 
 
 def main() -> None:
-    _preserve_docker_entrypoint()
+    project_root = Path(__file__).resolve().parent
+    os.chdir(project_root)
+
+    raw_port = os.environ.get("PORT", "8080").strip()
     try:
-        port = resolve_port()
-    except ValueError as exc:
-        print(f"[Mazaji launcher] {exc}", file=sys.stderr, flush=True)
+        port = int(raw_port)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        print(
+            f"[Mazaji launcher] Invalid PORT value: {raw_port!r}. "
+            "PORT must be an integer from 1 to 65535.",
+            file=sys.stderr,
+            flush=True,
+        )
         raise SystemExit(1)
 
+    try:
+        import gunicorn  # noqa: F401
+    except ImportError:
+        print(
+            "[Mazaji launcher] Gunicorn is missing. Railway must install "
+            "the dependencies from requirements.txt before starting.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(1)
+
+    command = [
+        sys.executable,
+        "-m",
+        "gunicorn",
+        "app:app",
+        "--bind",
+        f"0.0.0.0:{port}",
+        "--workers",
+        "1",
+        "--threads",
+        "4",
+        "--timeout",
+        "120",
+        "--graceful-timeout",
+        "30",
+        "--access-logfile",
+        "-",
+        "--error-logfile",
+        "-",
+    ]
+
     print(
-        f"[Mazaji launcher] Starting ASGI application on 0.0.0.0:{port}",
+        f"[Mazaji launcher] Starting Flask WSGI application on 0.0.0.0:{port}",
         flush=True,
     )
-    import uvicorn
-
-    uvicorn.run(
-        "asgi:application",
-        host="0.0.0.0",
-        port=port,
-        proxy_headers=True,
-        ws="wsproto",
-        timeout_keep_alive=75,
-        log_level="info",
-    )
+    os.execv(sys.executable, command)
 
 
 if __name__ == "__main__":
