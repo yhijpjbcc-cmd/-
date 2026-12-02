@@ -13,8 +13,30 @@ class SPAStaticHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, directory=None, **kwargs):
         super().__init__(*args, directory=directory, **kwargs)
 
+    def _is_private_path(self, request_path: str) -> bool:
+        """Never expose hidden files, runtime state, logs, secrets, or dependency trees."""
+        normalized = os.path.normpath(unquote(request_path).replace("\\", "/"))
+        parts = [part for part in normalized.split("/") if part and part not in {".", ".."}]
+        blocked_names = {
+            ".env", ".git", ".venv", "venv", "node_modules", "__pycache__",
+            ".mazagi-home", ".mazagi-tmp", ".mazagi-build", ".mazagi-publish",
+            "out.log", "errors.log", "database.sql", "db.json", "composer.lock",
+        }
+        for part in parts:
+            lower = part.lower()
+            if lower in blocked_names:
+                return True
+            if part.startswith(".") and lower != ".well-known":
+                return True
+            if lower.endswith((".env", ".sql", ".sqlite", ".sqlite3", ".db", ".log", ".zip", ".bak")):
+                return True
+        return False
+
     def send_head(self):
         request_path = unquote(urlsplit(self.path).path)
+        if self._is_private_path(request_path):
+            self.send_error(404, "Not Found")
+            return None
         translated = self.translate_path(request_path)
         if not os.path.exists(translated):
             # Unknown extensionless routes belong to the single-page app router.

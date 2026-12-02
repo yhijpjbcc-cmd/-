@@ -1081,7 +1081,7 @@
         <input type="file" id="websiteFolderInput" webkitdirectory directory multiple style="display:none" onchange="uploadWebsiteProject('folder',this.files)">
         <div id="websiteProgress" style="display:none;padding:12px;border-radius:14px;background:rgba(6,182,212,.09);border:1px solid rgba(6,182,212,.3);color:#bae6fd;margin-top:12px;line-height:1.8;"></div>
         <a id="websiteResultLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none;margin-top:14px;padding:12px;border-radius:14px;text-align:center;background:#064e3b;color:#a7f3d0;text-decoration:none;font-weight:800;">🌐 فتح الموقع بعد نجاح الفحص</a>
-        <p style="color:#9ca3cf;font-size:.78rem;line-height:1.8;margin:12px 0 0;">اختر ZIP أو مجلد الموقع. النظام يكتشف تلقائياً HTML أو Node.js أو Python أو PHP، ويثبت الاعتماديات ثم يفحص رابط الموقع قبل إعلان نجاح التشغيل.</p>
+        <p style="color:#9ca3cf;font-size:.78rem;line-height:1.8;margin:12px 0 0;">اختر ZIP أو مجلد الموقع. يتعرف النظام تلقائياً على HTML وNode.js وBun وDeno وPython وPHP وRuby وGo وJava/Kotlin و.NET وRust وElixir. يثبت الاعتماديات، وينفذ build عند الحاجة، ثم يشغل الموقع ويفحص استجابته. يمكن تشغيل لغات أو أطر أخرى إذا كان مشغلها متوفراً عبر Procfile أو ملف .mazagi.json لتحديد build وstart. لا يمكن إصلاح أخطاء منطق الكود أو اختراع مفاتيح قواعد البيانات والدفع وواجهات API تلقائياً. تنبيه أمني: ارفع مشاريع موثوقة فقط؛ تشغيل الأكواد المرفوعة ليس عزلاً كاملاً بحاوية مستقلة لكل موقع.</p>
     </div>
 </div>
 
@@ -1333,7 +1333,7 @@
                 const status = await statusResponse.json().catch(()=>({success:false,message:'تعذر قراءة حالة التجهيز'}));
                 if(!statusResponse.ok || !status.success) throw new Error(status.message || 'تعذر متابعة حالة الموقع');
                 progress.innerText = `🔧 ${status.message || 'جاري تجهيز الموقع'}
-النوع المكتشف: ${status.runtime || data.runtime || 'جارٍ الكشف'}`;
+النوع المكتشف: ${status.runtime_label || data.runtime_label || status.runtime || data.runtime || 'جارٍ الكشف'}`;
                 if(status.status === 'running' && status.server_status === 'Running' && status.url) {
                     resultLink.href = status.url;
                     resultLink.style.display = 'block';

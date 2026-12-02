@@ -22,6 +22,7 @@ import stat
 from datetime import datetime, timedelta
 from flask import Flask, send_from_directory, send_file, request, jsonify, session, redirect, make_response
 from werkzeug.middleware.proxy_fix import ProxyFix
+from website_runtime_engine import analyze_website_project, install_extra_runtime, extra_start_command
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # التخزين الدائم: نستخدم مسار Railway Volume إذا كان موجوداً.
@@ -544,7 +545,7 @@ def detect_python_packages(srv_path):
     return list(dict.fromkeys(packages))
 
 
-def ensure_python_environment(srv_path, log_file=None, strict=False):
+def ensure_python_environment(srv_path, log_file=None, strict=False, env=None):
     """Create an isolated Python environment and install declared or detected imports.
 
     With strict=True, a failed dependency installation is a hard failure; callers must
@@ -564,7 +565,7 @@ def ensure_python_environment(srv_path, log_file=None, strict=False):
             create = subprocess.run(
                 [sys.executable, "-m", "venv", venv_dir], cwd=srv_path,
                 stdout=log_file or subprocess.DEVNULL, stderr=subprocess.STDOUT,
-                timeout=180, check=False
+                timeout=180, check=False, env=env
             )
             if create.returncode != 0:
                 message = "تعذر إنشاء البيئة الافتراضية للمشروع"
@@ -618,7 +619,7 @@ def ensure_python_environment(srv_path, log_file=None, strict=False):
             proc = subprocess.run(
                 [venv_python, "-m", "pip", "install", "--disable-pip-version-check", "-r", req_file],
                 cwd=srv_path, stdout=log_file or subprocess.DEVNULL,
-                stderr=subprocess.STDOUT, timeout=600, check=False
+                stderr=subprocess.STDOUT, timeout=600, check=False, env=env
             )
             if proc.returncode != 0:
                 message = "فشل تثبيت مكتبات Python؛ راجع سجل الأخطاء أو أسماء الحزم في requirements.txt"
@@ -637,7 +638,7 @@ def ensure_python_environment(srv_path, log_file=None, strict=False):
         return sys.executable
 
 
-def _install_node_dependencies(srv_path, log_file):
+def _install_node_dependencies(srv_path, log_file, env=None):
     """Install/repair Node dependencies with npm, pnpm, or Yarn based on the lockfile."""
     package_json = os.path.join(srv_path, "package.json")
     if not os.path.isfile(package_json):
@@ -654,6 +655,15 @@ def _install_node_dependencies(srv_path, log_file):
     if len(present_locks) > 1:
         raise RuntimeError("وجدت أكثر من ملف قفل للحزم (npm/pnpm/yarn)؛ اترك ملف قفل واحداً فقط لتجنب تثبيت متضارب")
     manager = present_locks[0] if present_locks else "npm"
+    if not present_locks:
+        try:
+            with open(package_json, "r", encoding="utf-8") as package_stream:
+                package_data = json.load(package_stream)
+            package_hint = str(package_data.get("packageManager", "")).split("@", 1)[0].lower()
+            if package_hint in {"npm", "pnpm", "yarn"}:
+                manager = package_hint
+        except Exception:
+            pass
 
     if manager == "pnpm":
         executable = shutil.which("pnpm")
@@ -695,9 +705,15 @@ def _install_node_dependencies(srv_path, log_file):
     log_file.write(f"\n📦 تثبيت/إصلاح مكتبات Node.js باستخدام {manager}...\n")
     log_file.flush()
     proc = subprocess.run(command_prefix + install_args, cwd=srv_path, stdout=log_file,
-                          stderr=subprocess.STDOUT, timeout=900, check=False)
+                          stderr=subprocess.STDOUT, timeout=900, check=False, env=env)
+    if proc.returncode != 0 and manager == "npm":
+        log_file.write("⚠️ تعذر تثبيت npm ci المطابق لملف القفل؛ محاولة إصلاح آمنة واحدة عبر npm install...\n")
+        log_file.flush()
+        repair = subprocess.run(command_prefix + ["install", "--no-audit", "--no-fund"], cwd=srv_path,
+                                stdout=log_file, stderr=subprocess.STDOUT, timeout=900, check=False, env=env)
+        proc = repair
     if proc.returncode != 0:
-        raise RuntimeError(f"فشل تثبيت مكتبات Node.js عبر {manager}؛ راجع سجل out.log")
+        raise RuntimeError(f"فشل تثبيت مكتبات Node.js عبر {manager} حتى بعد محاولة الإصلاح؛ راجع سجل out.log")
     with open(marker, "w", encoding="ascii") as stream:
         stream.write(fingerprint)
     log_file.write(f"✅ تم تثبيت مكتبات Node.js عبر {manager} والتحقق من نجاح الأمر\n")
@@ -924,6 +940,10 @@ def _website_start_command(srv, python_bin, port):
     root = os.path.abspath(root if os.path.isabs(root) else os.path.join(srv["path"], root))
     runtime = srv.get("website_runtime", "static")
 
+    extended_command = extra_start_command(srv, int(port), BASE_DIR)
+    if extended_command is not None:
+        return extended_command
+
     if runtime == "static":
         runner = os.path.join(BASE_DIR, "website_static_runner.py")
         return [python_bin, runner, str(port), root], root
@@ -1062,6 +1082,39 @@ def _load_project_env_values(project_root, env, extra_root=None, log_file=None):
     return loaded
 
 
+def _website_runtime_environment(project_path, port=None):
+    """Build a minimal environment for uploaded sites; do not leak Mazaji/Railway secrets.
+
+    Per-site values belong in that site's .env file or a future per-site secrets UI.
+    Uploaded build scripts and runtime processes must not inherit the host control-plane
+    environment (BOT_TOKEN, database credentials, session keys, etc.).
+    """
+    allowed = {
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "JAVA_HOME", "DOTNET_ROOT",
+        "LD_LIBRARY_PATH", "MISE_DATA_DIR", "MISE_INSTALLS_DIR", "MISE_SHIMS_DIR",
+        "RAILPACK_HOME", "NIX_PROFILES", "NIX_SSL_CERT_FILE",
+    }
+    env = {key: value for key, value in os.environ.items() if key in allowed and value}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("LC_ALL", "C.UTF-8")
+    safe_home = os.path.join(os.path.abspath(project_path), ".mazagi-home")
+    safe_tmp = os.path.join(os.path.abspath(project_path), ".mazagi-tmp")
+    os.makedirs(safe_home, exist_ok=True)
+    os.makedirs(safe_tmp, exist_ok=True)
+    env["HOME"] = safe_home
+    env["TMPDIR"] = safe_tmp
+    env["TEMP"] = safe_tmp
+    env["TMP"] = safe_tmp
+    env["PYTHONUNBUFFERED"] = "1"
+    if port is not None:
+        env["PORT"] = str(port)
+        env["SERVER_PORT"] = str(port)
+        env["HOST"] = "0.0.0.0"
+    return env
+
+
 def start_server_process(folder):
     lock = _server_start_lock(folder)
     if not lock.acquire(blocking=False):
@@ -1150,10 +1203,24 @@ def start_server_process(folder):
         with open(log_path, "a", encoding="utf-8") as log_file:
             log_file.write(f"\n{run_marker}\n{'='*60}\n🚀 بدء التشغيل - {datetime.now()}\n📁 {main_file or srv.get('name')}\n🔌 المنفذ: {port}\n🏷 النوع: {server_type}\n{'='*60}\n")
             log_file.flush()
-            env = os.environ.copy()
+            env = _website_runtime_environment(srv_path, port) if is_website else os.environ.copy()
             env["PORT"] = str(port)
             env["SERVER_PORT"] = str(port)
             env["HOST"] = "0.0.0.0"
+            if is_website:
+                runtime_name = srv.get("website_runtime")
+                if runtime_name == "dotnet":
+                    env["ASPNETCORE_URLS"] = f"http://0.0.0.0:{port}"
+                    env.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
+                elif runtime_name == "java":
+                    existing_java_opts = env.get("JAVA_TOOL_OPTIONS", "").strip()
+                    env["JAVA_TOOL_OPTIONS"] = (existing_java_opts + " " if existing_java_opts else "") + f"-Dserver.port={port}"
+                elif runtime_name == "ruby":
+                    env.setdefault("RAILS_ENV", "production")
+                    env.setdefault("RACK_ENV", "production")
+                elif runtime_name == "elixir":
+                    env.setdefault("MIX_ENV", "prod")
+                    env["PHX_SERVER"] = "true"
             dotenv_root = os.path.abspath(os.path.join(srv_path, srv.get("site_root") or "")) if is_website else None
             _load_project_env_values(srv_path, env, extra_root=dotenv_root, log_file=log_file)
             if is_website and srv.get("website_runtime") == "php":
@@ -1164,7 +1231,7 @@ def start_server_process(folder):
                 python_bin = sys.executable
                 if runtime == "python":
                     site_root_for_python = os.path.abspath(os.path.join(srv_path, srv.get("site_root") or ""))
-                    python_bin = ensure_python_environment(site_root_for_python, log_file, strict=True)
+                    python_bin = ensure_python_environment(site_root_for_python, log_file, strict=True, env=env)
                 cmd, working_dir = _website_start_command(srv, python_bin, port)
             elif server_type == "Node.js":
                 auto_install_deps(srv_path, "Node.js", log_file, strict=True)
@@ -2752,163 +2819,14 @@ def _auto_install_after_upload(srv_path: str, server_type: str, log_path: str):
 
 
 def _website_project_root(project_path):
-    """Resolve common ZIP layouts where the actual site sits in one wrapper folder."""
-    current = os.path.abspath(project_path)
-    ignored = {".git", "__MACOSX", "node_modules", ".venv", "venv", "__pycache__"}
-    for _ in range(4):
-        names = [n for n in os.listdir(current) if n not in ignored and not n.startswith(".")]
-        markers = {"package.json", "composer.json", "manage.py", "requirements.txt", "index.html", "index.htm", "index.php"}
-        if any(name in markers for name in names):
-            return current
-        dirs = [n for n in names if os.path.isdir(os.path.join(current, n))]
-        files = [n for n in names if os.path.isfile(os.path.join(current, n))]
-        if len(dirs) == 1 and not files:
-            current = os.path.join(current, dirs[0])
-            continue
-        nested_markers = []
-        for walk_root, walk_dirs, walk_files in os.walk(current):
-            walk_dirs[:] = [d for d in walk_dirs if d not in ignored]
-            if os.path.relpath(walk_root, current).count(os.sep) >= 3:
-                walk_dirs[:] = []
-            if any(name in markers for name in walk_files):
-                nested_markers.append(walk_root)
-                if len(nested_markers) > 1:
-                    break
-        if len(nested_markers) == 1:
-            return nested_markers[0]
-        break
-    return current
+    """Resolve the actual website root within an uploaded ZIP/folder."""
+    from website_runtime_engine import find_project_root
+    return str(find_project_root(project_path))
 
 
 def _analyse_website_project(project_path):
-    """Detect static HTML, Node, PHP/Laravel, Django, Flask or FastAPI projects."""
-    project_abs = os.path.abspath(project_path)
-    root = _website_project_root(project_abs)
-    rel_root = os.path.relpath(root, project_abs)
-    rel_root = "" if rel_root == "." else rel_root
-
-    def relative(path):
-        value = os.path.relpath(os.path.abspath(path), project_abs)
-        return "" if value == "." else value.replace(os.sep, "/")
-
-    package_file = os.path.join(root, "package.json")
-    if os.path.isfile(package_file):
-        try:
-            with open(package_file, "r", encoding="utf-8") as f:
-                package = json.load(f)
-        except Exception as exc:
-            raise ValueError(f"ملف package.json غير صالح: {exc}")
-        if not isinstance(package, dict):
-            raise ValueError("package.json يجب أن يحتوي كائن JSON")
-        return {"runtime": "node", "framework": "node", "root": rel_root,
-                "project_root": rel_root, "entrypoint": package.get("main", "")}
-
-    if os.path.isfile(os.path.join(root, "manage.py")):
-        return {"runtime": "python", "framework": "django", "root": rel_root,
-                "project_root": rel_root, "entrypoint": "manage.py"}
-
-    composer_file = os.path.join(root, "composer.json")
-    php_index = os.path.join(root, "index.php")
-    public_php_index = os.path.join(root, "public", "index.php")
-    artisan_file = os.path.join(root, "artisan")
-    if os.path.isfile(artisan_file) and os.path.isfile(public_php_index):
-        return {"runtime": "php", "framework": "laravel", "root": rel_root,
-                "project_root": rel_root, "entrypoint": "artisan"}
-    if os.path.isfile(php_index):
-        return {"runtime": "php", "framework": "php", "root": rel_root,
-                "project_root": rel_root, "entrypoint": "index.php"}
-    if os.path.isfile(public_php_index):
-        return {"runtime": "php", "framework": "php", "root": relative(os.path.dirname(public_php_index)),
-                "project_root": rel_root, "entrypoint": "index.php"}
-
-    py_candidates = []
-    python_text = []
-    for walk_root, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
-        depth = os.path.relpath(walk_root, root).count(os.sep)
-        if depth > 3:
-            dirs[:] = []
-            continue
-        for filename in files:
-            if filename.endswith(".py"):
-                rel = os.path.relpath(os.path.join(walk_root, filename), root).replace(os.sep, "/")
-                py_candidates.append(rel)
-                if len(python_text) < 8:
-                    try:
-                        with open(os.path.join(walk_root, filename), "r", encoding="utf-8", errors="ignore") as f:
-                            python_text.append(f.read(250000))
-                    except Exception:
-                        pass
-    joined = "\n".join(python_text).lower()
-    if py_candidates and ("from flask" in joined or "import flask" in joined):
-        preferred = next((x for x in py_candidates if os.path.basename(x) in {"app.py", "main.py", "wsgi.py"}), py_candidates[0])
-        return {"runtime": "python", "framework": "flask", "root": rel_root,
-                "project_root": rel_root, "entrypoint": preferred}
-    if py_candidates and ("from fastapi" in joined or "import fastapi" in joined):
-        preferred = next((x for x in py_candidates if os.path.basename(x) in {"main.py", "app.py"}), py_candidates[0])
-        return {"runtime": "python", "framework": "fastapi", "root": rel_root,
-                "project_root": rel_root, "entrypoint": preferred}
-
-    html_candidates = []
-    php_candidates = []
-    for walk_root, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
-        for filename in files:
-            low = filename.lower()
-            if low.endswith((".html", ".htm")):
-                html_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root))
-            elif low.endswith(".php"):
-                php_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root))
-
-    # A PHP project must never be served as static text: that could expose PHP source.
-    if php_candidates or os.path.isfile(composer_file):
-        preferred_php = next((x for x in php_candidates if os.path.basename(x).lower() == "index.php"), None)
-        if not preferred_php and php_candidates:
-            preferred_php = php_candidates[0]
-        if preferred_php:
-            php_entry_abs = os.path.abspath(os.path.join(root, preferred_php))
-            php_docroot = os.path.dirname(php_entry_abs)
-            entry_name = os.path.basename(php_entry_abs)
-            if entry_name.lower() != "index.php" and not os.path.exists(os.path.join(php_docroot, "index.php")):
-                # Make the selected PHP page the safe default page without copying it or losing assets.
-                with open(os.path.join(php_docroot, "index.php"), "w", encoding="utf-8") as f:
-                    f.write("<?php require __DIR__ . '/' . " + repr(entry_name) + "; ?>")
-            return {"runtime": "php", "framework": "php", "root": relative(php_docroot),
-                    "project_root": rel_root, "entrypoint": "index.php"}
-        raise ValueError("تم العثور على composer.json لكن لم أجد index.php أو صفحة PHP لتشغيلها")
-
-    if html_candidates:
-        preferred = next((x for x in html_candidates if os.path.basename(x).lower() in {"index.html", "index.htm"}), html_candidates[0])
-        preferred_abs = os.path.abspath(os.path.join(root, preferred))
-        static_root = os.path.dirname(preferred_abs)
-        static_rel_root = relative(static_root)
-        if os.path.basename(preferred_abs).lower() not in {"index.html", "index.htm"}:
-            redirect_name = os.path.basename(preferred_abs)
-            redirect_file = os.path.join(static_root, "index.html")
-            if not os.path.exists(redirect_file):
-                with open(redirect_file, "w", encoding="utf-8") as redirect:
-                    redirect.write('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=' + quote(redirect_name) + '"><title>Opening site</title>')
-        return {"runtime": "static", "framework": "static", "root": static_rel_root,
-                "project_root": rel_root, "entrypoint": "index.html"}
-
-    if py_candidates:
-        preferred = next((x for x in py_candidates if os.path.basename(x) in {"app.py", "main.py", "run.py"}), py_candidates[0])
-        return {"runtime": "python", "framework": "python", "root": rel_root,
-                "project_root": rel_root, "entrypoint": preferred}
-
-    # Standalone Node server files can still be hosted even when package.json is missing.
-    js_candidates = []
-    for walk_root, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__"}]
-        for filename in files:
-            if filename.endswith((".js", ".mjs", ".cjs")):
-                js_candidates.append(os.path.relpath(os.path.join(walk_root, filename), root).replace(os.sep, "/"))
-    if js_candidates:
-        preferred = next((x for x in js_candidates if os.path.basename(x) in {"server.js", "index.js", "app.js", "main.js"}), js_candidates[0])
-        return {"runtime": "node", "framework": "node", "root": rel_root,
-                "project_root": rel_root, "entrypoint": preferred}
-
-    raise ValueError("لم أجد موقعاً قابلاً للتشغيل. ارفع ZIP يحتوي index.html أو package.json أو مشروع Python/PHP")
+    """Detect static and server-rendered sites across supported web runtimes."""
+    return analyze_website_project(project_path)
 
 
 def _append_requirement(requirements_path, package_name):
@@ -2935,6 +2853,9 @@ def _install_website_dependencies(folder, srv):
     site_root = os.path.abspath(os.path.join(path, srv.get("site_root") or ""))
     project_root = os.path.abspath(os.path.join(path, srv.get("website_project_root") or srv.get("site_root") or ""))
     runtime = srv.get("website_runtime", "static")
+    build_env = _website_runtime_environment(path, srv.get("port"))
+    # Allow per-site environment files during build (values are never logged).
+    _load_project_env_values(path, build_env, extra_root=site_root, log_file=None)
     log_path = os.path.join(path, "out.log")
     with open(log_path, "a", encoding="utf-8") as log:
         log.write(f"\n{'='*55}\n🧩 فحص موقع الويب وتثبيت الاعتماديات ({runtime})\n{'='*55}\n")
@@ -2946,24 +2867,25 @@ def _install_website_dependencies(folder, srv):
             package_path = os.path.join(site_root, "package.json")
             with open(package_path, "r", encoding="utf-8") as f:
                 package = json.load(f)
-            _install_node_dependencies(site_root, log)
+            _install_node_dependencies(site_root, log, env=build_env)
             scripts = package.get("scripts", {}) or {}
-            if scripts.get("build") and not scripts.get("start"):
+            if scripts.get("build"):
                 npm = shutil.which("npm")
                 if not npm:
                     raise RuntimeError("npm غير متوفر على الاستضافة لتنفيذ build")
-                log.write("🏗️ بناء ملفات الموقع...\n"); log.flush()
+                log.write("🏗️ تنفيذ build للموقع قبل التشغيل...\n"); log.flush()
                 build = subprocess.run([npm, "run", "build"], cwd=site_root, stdout=log,
-                                        stderr=subprocess.STDOUT, timeout=900, check=False)
+                                        stderr=subprocess.STDOUT, timeout=1200, check=False, env=build_env)
                 if build.returncode != 0:
-                    raise RuntimeError("فشل بناء الموقع عبر npm run build")
-                for candidate in ("dist", "build", "out"):
-                    candidate_path = os.path.join(site_root, candidate)
-                    if os.path.isfile(os.path.join(candidate_path, "index.html")):
-                        srv["website_runtime"] = "static"
-                        srv["site_root"] = os.path.relpath(candidate_path, path)
-                        log.write(f"✅ تم بناء الموقع وسيتم تقديم الملفات من {candidate}\n")
-                        break
+                    raise RuntimeError("فشل بناء الموقع عبر npm run build؛ راجع سجل البناء")
+                if not scripts.get("start"):
+                    for candidate in ("dist", "build", "out"):
+                        candidate_path = os.path.join(site_root, candidate)
+                        if os.path.isfile(os.path.join(candidate_path, "index.html")):
+                            srv["website_runtime"] = "static"
+                            srv["site_root"] = os.path.relpath(candidate_path, path)
+                            log.write(f"✅ تم بناء الموقع وسيتم تقديم الملفات من {candidate}\n")
+                            break
             log.write("✅ انتهى إعداد Node.js\n")
             return True
         if runtime == "php":
@@ -2974,7 +2896,7 @@ def _install_website_dependencies(folder, srv):
                     raise RuntimeError("Composer غير مثبت على الاستضافة؛ لا يمكن تثبيت composer.json")
                 proc = subprocess.run([composer, "install", "--no-dev", "--prefer-dist", "--no-interaction"],
                                       cwd=project_root, stdout=log, stderr=subprocess.STDOUT,
-                                      timeout=900, check=False)
+                                      timeout=900, check=False, env=build_env)
                 if proc.returncode != 0:
                     raise RuntimeError("فشل تثبيت مكتبات PHP عبر Composer")
             if not shutil.which("php"):
@@ -2984,17 +2906,20 @@ def _install_website_dependencies(folder, srv):
         if runtime == "python":
             framework = srv.get("website_framework", "python")
             req_file = os.path.join(site_root, "requirements.txt")
-            python_bin = ensure_python_environment(site_root, log, strict=True)
+            python_bin = ensure_python_environment(site_root, log, strict=True, env=build_env)
             if framework in {"flask", "fastapi"}:
                 runner = "gunicorn" if framework == "flask" else "uvicorn"
                 proc = subprocess.run([python_bin, "-m", "pip", "install", "--disable-pip-version-check", runner],
                                       cwd=site_root, stdout=log, stderr=subprocess.STDOUT,
-                                      timeout=600, check=False)
+                                      timeout=600, check=False, env=build_env)
                 if proc.returncode != 0:
                     raise RuntimeError(f"تعذر تثبيت مشغل موقع Python ({runner})")
             log.write("✅ انتهى إعداد Python\n")
             return True
-        raise RuntimeError(f"نوع تشغيل غير معروف: {runtime}")
+        if install_extra_runtime(srv, log, env=build_env):
+            log.write(f"✅ انتهى إعداد {runtime}\n")
+            return True
+        raise RuntimeError(f"نوع تشغيل غير معروف أو غير مدعوم: {runtime}")
 
 
 def _safe_extract_zip(zip_path, destination, max_unpacked_bytes=1024 * 1024 * 1024):
@@ -3289,6 +3214,13 @@ def create_website_from_upload():
             "site_root": site_root,
             "website_project_root": analysis.get("project_root", analysis.get("root", "")),
             "site_entrypoint": analysis.get("entrypoint", ""),
+            "website_build_system": analysis.get("build_system", ""),
+            "website_project_file": analysis.get("project_file", ""),
+            "custom_start_command": analysis.get("custom_start_command", ""),
+            "custom_build_commands": analysis.get("custom_build_commands", []),
+            "custom_working_dir": analysis.get("custom_working_dir", ""),
+            "procfile_start_command": analysis.get("procfile_start_command", ""),
+            "runtime_label": analysis.get("runtime_label", analysis.get("runtime", "")),
             "provision_status": "queued",
             "provision_message": "تم رفع المشروع؛ بانتظار بدء التحليل والتثبيت"
         }
@@ -3300,7 +3232,8 @@ def create_website_from_upload():
             "folder": folder,
             "server_type": "Website",
             "runtime": analysis["runtime"],
-            "message": "تم استلام الموقع. يجري الآن تحليل الملفات وتثبيت المكتبات ثم اختبار رابط الفتح؛ لن يظهر نجاح قبل اكتمال الفحص."
+            "runtime_label": analysis.get("runtime_label", analysis["runtime"]),
+            "message": f"تم استلام الموقع. تم اكتشاف {analysis.get('runtime_label', analysis['runtime'])}؛ يجري تحليل الملفات وتثبيت الاعتماديات ثم اختبار رابط الفتح. لن يظهر النجاح قبل اكتمال الفحص."
         }), 202
     except Exception as exc:
         shutil.rmtree(path, ignore_errors=True)
@@ -3321,6 +3254,7 @@ def website_provision_status(folder):
         "message": srv.get("provision_message", ""),
         "server_status": srv.get("status", "Stopped"),
         "runtime": srv.get("website_runtime"),
+        "runtime_label": srv.get("runtime_label", srv.get("website_runtime", "")),
         "diagnostics": srv.get("website_diagnostics", {})
     }
     if status == "running" and srv.get("status") == "Running" and srv.get("website_mode"):
