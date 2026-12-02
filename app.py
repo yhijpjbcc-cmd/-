@@ -2,7 +2,8 @@ import os
 import json
 import subprocess
 import re
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin, urlparse
+from html.parser import HTMLParser
 import sys
 import hashlib
 import secrets
@@ -41,8 +42,10 @@ os.makedirs(PHP_DIR, exist_ok=True)
 
 app = Flask(__name__, static_folder=BASE_DIR)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.secret_key = "MERO_HOST_STABLE_SECRET_2026_XK9"
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
+# Keep the hosting platform session separate from cookies used by customer websites.
+app.secret_key = os.environ.get("MAZAGI_SECRET_KEY") or "MERO_HOST_STABLE_SECRET_2026_XK9"
+app.config["SESSION_COOKIE_NAME"] = "mazaji_session"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
@@ -733,6 +736,61 @@ def auto_install_deps(srv_path: str, server_type: str, log_file, strict=False):
 # يمنع طلبين متزامنين من تشغيل المشروع نفسه أكثر من مرة.
 _SERVER_START_LOCKS = {}
 _SERVER_START_LOCKS_GUARD = threading.Lock()
+_FILE_REPLACE_LOCKS = {}
+_FILE_REPLACE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_replace_lock(folder):
+    with _FILE_REPLACE_LOCKS_GUARD:
+        return _FILE_REPLACE_LOCKS.setdefault(folder, threading.Lock())
+
+
+class _WebsiteHTMLInspector(HTMLParser):
+    """Collect same-origin page assets, navigation links and form actions."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.assets = []
+        self.links = []
+        self.forms = []
+        self.script_count = 0
+        self.text_parts = []
+        self._in_script = False
+        self._in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        tag = tag.lower()
+        if tag == "script":
+            self.script_count += 1
+        src = attrs.get("src")
+        href = attrs.get("href")
+        if src and tag in {"script", "img", "source", "iframe", "audio", "video"}:
+            self.assets.append((src, "critical" if tag == "script" else "optional"))
+        if href and tag == "link":
+            rel = (attrs.get("rel") or "").lower()
+            if "stylesheet" in rel or "modulepreload" in rel or "preload" in rel:
+                self.assets.append((href, "critical"))
+            elif "icon" in rel:
+                self.assets.append((href, "optional"))
+        if href and tag == "a":
+            self.links.append(href)
+        if tag == "form":
+            self.forms.append(attrs.get("action") or "")
+        if tag == "script":
+            self._in_script = True
+        if tag == "style":
+            self._in_style = True
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script":
+            self._in_script = False
+        elif tag.lower() == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if not self._in_script and not self._in_style and data and data.strip():
+            self.text_parts.append(data.strip())
+
 
 
 def _server_start_lock(folder):
@@ -839,6 +897,22 @@ def _tail_file(path, max_lines=25):
         return ""
 
 
+def _current_run_log(path, max_lines=120):
+    """Read only log lines written since the most recent Mazaji run marker."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - 2 * 1024 * 1024), os.SEEK_SET)
+            text = stream.read()
+        marker = text.rfind("===== MAZAGI_RUN_START ")
+        if marker >= 0:
+            text = text[marker:]
+        return "\n".join(text.splitlines()[-max_lines:])
+    except Exception:
+        return ""
+
+
 def _python_site_module(entrypoint):
     module = os.path.splitext(str(entrypoint).replace("\\", "/"))[0]
     return module.replace("/", ".").strip(".")
@@ -851,14 +925,16 @@ def _website_start_command(srv, python_bin, port):
     runtime = srv.get("website_runtime", "static")
 
     if runtime == "static":
-        return [python_bin, "-m", "http.server", str(port), "--bind", "0.0.0.0", "--directory", root], root
+        runner = os.path.join(BASE_DIR, "website_static_runner.py")
+        return [python_bin, runner, str(port), root], root
     if runtime == "php":
         php = shutil.which("php")
         if not php:
             raise RuntimeError("PHP غير مثبت على الاستضافة؛ تأكد من إعداد PHP CLI في Railpack")
         if srv.get("website_framework") == "laravel" and os.path.isfile(os.path.join(root, "artisan")):
             return [php, "artisan", "serve", "--host=0.0.0.0", f"--port={port}"], root
-        return [php, "-S", f"0.0.0.0:{port}", "-t", root], root
+        router = os.path.join(BASE_DIR, "website_php_router.php")
+        return [php, "-S", f"0.0.0.0:{port}", "-t", root, router], root
     if runtime == "node":
         npm = shutil.which("npm")
         node = shutil.which("node")
@@ -938,6 +1014,54 @@ def _verify_telegram_token(token, timeout=8):
 
 
 # ============== تشغيل السيرفر ==============
+def _load_project_env_values(project_root, env, extra_root=None, log_file=None):
+    """Load simple KEY=VALUE pairs from project .env files without logging secrets.
+
+    Variables supplied by Railway/the hosting environment take precedence over .env.
+    This lets edited .env files take effect on redeploy when a key is not set by the host.
+    """
+    roots = []
+    for root in (project_root, extra_root):
+        if root:
+            real_root = os.path.abspath(root)
+            if real_root not in roots:
+                roots.append(real_root)
+    loaded = []
+    for root in roots:
+        env_path = os.path.join(root, ".env")
+        if not os.path.isfile(env_path) or os.path.islink(env_path):
+            continue
+        try:
+            with open(env_path, "r", encoding="utf-8-sig") as stream:
+                for raw_line in stream:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].lstrip()
+                    if "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip()
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                        continue
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                        value = value[1:-1]
+                    elif " #" in value:
+                        value = value.split(" #", 1)[0].rstrip()
+                    # Existing platform variables intentionally take precedence.
+                    if key not in env:
+                        env[key] = value
+                        loaded.append(key)
+        except Exception as exc:
+            if log_file:
+                log_file.write(f"⚠️ تعذر قراءة ملف إعدادات .env في {root}: {exc}\n")
+    if log_file and loaded:
+        log_file.write("✅ تم تحميل إعدادات .env للمفاتيح غير المحددة في متغيرات الاستضافة (دون عرض القيم)\n")
+    return loaded
+
+
 def start_server_process(folder):
     lock = _server_start_lock(folder)
     if not lock.acquire(blocking=False):
@@ -1022,13 +1146,18 @@ def start_server_process(folder):
         error_path = os.path.join(srv_path, "errors.log")
         os.makedirs(srv_path, exist_ok=True)
 
+        run_marker = f"===== MAZAGI_RUN_START {datetime.now().isoformat(timespec='seconds')} ====="
         with open(log_path, "a", encoding="utf-8") as log_file:
-            log_file.write(f"\n{'='*60}\n🚀 بدء التشغيل - {datetime.now()}\n📁 {main_file or srv.get('name')}\n🔌 المنفذ: {port}\n🏷 النوع: {server_type}\n{'='*60}\n")
+            log_file.write(f"\n{run_marker}\n{'='*60}\n🚀 بدء التشغيل - {datetime.now()}\n📁 {main_file or srv.get('name')}\n🔌 المنفذ: {port}\n🏷 النوع: {server_type}\n{'='*60}\n")
             log_file.flush()
             env = os.environ.copy()
             env["PORT"] = str(port)
             env["SERVER_PORT"] = str(port)
             env["HOST"] = "0.0.0.0"
+            dotenv_root = os.path.abspath(os.path.join(srv_path, srv.get("site_root") or "")) if is_website else None
+            _load_project_env_values(srv_path, env, extra_root=dotenv_root, log_file=log_file)
+            if is_website and srv.get("website_runtime") == "php":
+                env["MAZAGI_SITE_ROOT"] = os.path.abspath(os.path.join(srv_path, srv.get("site_root") or ""))
 
             if is_website:
                 runtime = srv.get("website_runtime", "static")
@@ -1060,6 +1189,8 @@ def start_server_process(folder):
             log_file.flush()
 
         with open(log_path, "a", encoding="utf-8") as stdout_log, open(error_path, "a", encoding="utf-8") as stderr_log:
+            stderr_log.write(f"\n{run_marker}\n")
+            stderr_log.flush()
             proc = subprocess.Popen(
                 cmd, cwd=working_dir, stdout=stdout_log, stderr=stderr_log,
                 env=env, preexec_fn=os.setsid if hasattr(os, "setsid") else None
@@ -1432,7 +1563,7 @@ def api_login():
 def api_logout():
     session.clear()
     response = make_response(jsonify({"success": True}))
-    response.set_cookie('session', '', expires=0)
+    response.set_cookie(app.config['SESSION_COOKIE_NAME'], '', expires=0)
     return response
 
 @app.route('/api/current_user')
@@ -1445,7 +1576,8 @@ def api_current_user():
                 "username": session["username"],
                 "is_admin": u.get("is_admin", False) or session["username"] == ADMIN_USERNAME,
                 "plan": u.get("plan", "free"),
-                "status": u.get("status", "approved")
+                "status": u.get("status", "approved"),
+                "api_key": u.get("api_key")
             })
     return jsonify({"success": False})
 
@@ -1621,10 +1753,30 @@ def create_api_key():
     if 'username' not in session:
         return jsonify({"success": False, "message": "غير مصرح"}), 401
     username = session['username']
+    user = db.get("users", {}).get(username)
+    if not user:
+        return jsonify({"success": False, "message": "المستخدم غير موجود"}), 404
+    old_key = user.get("api_key")
     new_key = generate_api_key()
-    db["users"][username]["api_key"] = new_key
-    save_db(db)
+    user["api_key"] = new_key
+    if not save_db(db):
+        user["api_key"] = old_key
+        return jsonify({"success": False, "message": "تعذر حفظ مفتاح API"}), 500
     return jsonify({"success": True, "api_key": new_key, "message": "تم إنشاء مفتاح API"})
+
+@app.route('/api/revoke_api_key', methods=['POST'])
+def revoke_api_key():
+    if 'username' not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    user = db.get("users", {}).get(session['username'])
+    if not user:
+        return jsonify({"success": False, "message": "المستخدم غير موجود"}), 404
+    old_key = user.get("api_key")
+    user["api_key"] = None
+    if not save_db(db):
+        user["api_key"] = old_key
+        return jsonify({"success": False, "message": "تعذر حفظ إبطال المفتاح"}), 500
+    return jsonify({"success": True, "message": "تم إبطال مفتاح API؛ لم يعد صالحاً"})
 
 @app.route('/api/link_telegram', methods=['POST'])
 def link_telegram():
@@ -1858,8 +2010,8 @@ def server_open(folder):
 
     return jsonify({"success": True, **result})
 
-@app.route('/site/<folder>/', defaults={'subpath': ''})
-@app.route('/site/<folder>/<path:subpath>')
+@app.route('/site/<folder>/', defaults={'subpath': ''}, methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
+@app.route('/site/<folder>/<path:subpath>', methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
 def proxy_user_site(folder, subpath):
     """وكيل بسيط لعرض مواقع السيرفرات من خلال رابط فتح واحد."""
     srv = db["servers"].get(unquote(folder))
@@ -1882,11 +2034,14 @@ def proxy_user_site(folder, subpath):
             method=request.method,
             url=f"http://127.0.0.1:{int(srv['port'])}{target_path}",
             headers={
-                k: v for k, v in request.headers.items()
-                if k.lower() not in {"host", "content-length"}
+                **{k: v for k, v in request.headers.items()
+                   if k.lower() not in {"host", "content-length", "cookie"}},
+                "X-Forwarded-Prefix": f"/site/{quote(unquote(folder), safe='')}",
+                "X-Forwarded-Proto": request.scheme,
+                "X-Forwarded-Host": request.host,
             },
             data=request.get_data(),
-            cookies=request.cookies,
+            cookies={k: v for k, v in request.cookies.items() if k != app.config["SESSION_COOKIE_NAME"]},
             allow_redirects=False,
             timeout=30,
             stream=True
@@ -1894,25 +2049,48 @@ def proxy_user_site(folder, subpath):
 
         excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
         headers = [(k, v) for k, v in upstream.headers.items()
-                   if k.lower() not in excluded]
+                   if k.lower() not in excluded and k.lower() != "set-cookie"]
         prefix = f"/site/{quote(unquote(folder), safe='')}/"
         content_type = upstream.headers.get("Content-Type", "").lower()
 
         from flask import Response
-        if "text/html" in content_type or "text/css" in content_type:
+        if any(kind in content_type for kind in ("text/html", "text/css", "javascript", "application/json", "text/plain")):
             body = upstream.content.decode("utf-8", errors="replace")
-            # Rewrite root-absolute local assets so they remain under the per-project proxy path.
-            body = re.sub(r"((?:href|src|action)\s*=\s*[\"'])/(?!/)", lambda m: m.group(1) + prefix, body, flags=re.IGNORECASE)
-            body = re.sub(r"url\(\s*([\"']?)/(?!/)", lambda m: "url(" + m.group(1) + prefix, body, flags=re.IGNORECASE)
+            # Rewrite root-absolute paths in HTML and CSS for this site's URL prefix.
+            if "text/html" in content_type:
+                body = re.sub(r"((?:href|src|action)\s*=\s*[\"'])/(?!/)", lambda m: m.group(1) + prefix, body, flags=re.IGNORECASE)
+                body = re.sub(r"url\(\s*([\"']?)/(?!/)", lambda m: "url(" + m.group(1) + prefix, body, flags=re.IGNORECASE)
+            elif "text/css" in content_type:
+                body = re.sub(r"url\(\s*([\"']?)/(?!/)", lambda m: "url(" + m.group(1) + prefix, body, flags=re.IGNORECASE)
+            elif "javascript" in content_type or "application/json" in content_type:
+                # Common SPA/API paths such as fetch('/api/login') need to be proxied too.
+                body = re.sub(r"([\"'`])/(?![/])", lambda m: m.group(1) + prefix, body)
             response = Response(body, status=upstream.status_code, headers=headers)
         else:
             response = Response(upstream.iter_content(chunk_size=8192),
                                 status=upstream.status_code,
                                 headers=headers)
+
+        # Isolate each hosted site's own session cookie to its URL prefix.
+        cookie_headers = []
+        try:
+            cookie_headers = upstream.raw.headers.getlist("Set-Cookie")
+        except Exception:
+            single_cookie = upstream.headers.get("Set-Cookie")
+            if single_cookie:
+                cookie_headers = [single_cookie]
+        for cookie_header in cookie_headers:
+            cookie = re.sub(r";\s*Path=/", "; Path=" + prefix.rstrip("/"), cookie_header, flags=re.IGNORECASE)
+            if not re.search(r";\s*Path=", cookie, re.IGNORECASE):
+                cookie += "; Path=" + prefix.rstrip("/")
+            response.headers.add("Set-Cookie", cookie)
+
         location = response.headers.get("Location")
         if location and location.startswith("/") and not location.startswith("//"):
             response.headers["Location"] = prefix + location.lstrip("/")
         response.headers["Cache-Control"] = response.headers.get("Cache-Control", "no-store")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.call_on_close(upstream.close)
         return response
     except Exception as e:
         return f"تعذر فتح الموقع: {e}", 502
@@ -2028,13 +2206,25 @@ def server_action(folder, action):
         return jsonify({"success": False, "message": "غير مصرح"})
     if action == "start":
         ok, msg = start_server_process(folder)
-        return jsonify({"success": ok, "message": msg})
+        if ok and srv.get("website_mode"):
+            report = _diagnose_website(folder)
+            if not report.get("ok"):
+                stop_server_process(folder)
+                ok = False
+                msg = "الموقع بدأ لكن فشل الفحص التفصيلي: " + "؛ ".join(report.get("errors", [])[:4])
+        return jsonify({"success": ok, "message": msg, "diagnostics": srv.get("website_diagnostics", {})})
     elif action == "stop":
         ok = stop_server_process(folder)
         return jsonify({"success": ok, "message": "🛑 تم الإيقاف" if ok else "تعذر إيقاف العملية"})
     elif action == "restart":
         ok, msg = restart_server(folder)
-        return jsonify({"success": ok, "message": msg})
+        if ok and srv.get("website_mode"):
+            report = _diagnose_website(folder)
+            if not report.get("ok"):
+                stop_server_process(folder)
+                ok = False
+                msg = "إعادة التشغيل تمت لكن فشل الفحص التفصيلي: " + "؛ ".join(report.get("errors", [])[:4])
+        return jsonify({"success": ok, "message": msg, "diagnostics": srv.get("website_diagnostics", {})})
     elif action == "delete":
         if not stop_server_process(folder):
             return jsonify({"success": False, "message": "تعذر إيقاف العملية؛ لم يتم حذف المشروع"}), 409
@@ -2145,6 +2335,85 @@ def download_user_file(folder, filename):
         return jsonify({"success": False, "message": "الملف غير موجود"}), 404
     return send_file(fpath, as_attachment=True, download_name=os.path.basename(fpath))
 
+@app.route('/api/server/download/<folder>', methods=['GET'])
+def download_server_project(folder):
+    """Download a portable ZIP of the selected project without secrets/caches."""
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db["servers"].get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    if srv.get("deploy_status") in {"queued", "installing", "starting"} or _file_replace_lock(folder).locked():
+        return jsonify({"success": False, "message": "لا يمكن تنزيل المشروع أثناء الاستبدال أو إعادة النشر؛ انتظر اكتمال العملية"}), 409
+
+    root = os.path.abspath(srv.get("path", ""))
+    expected = os.path.abspath(_safe_server_dir(srv.get("owner"), folder) or "")
+    if not expected or os.path.normcase(root) != os.path.normcase(expected) or not os.path.isdir(root):
+        return jsonify({"success": False, "message": "مجلد المشروع غير صالح أو غير موجود"}), 400
+
+    excluded_dirs = {
+        ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".tox", ".idea", ".vscode", ".mazaji_internal"
+    }
+    excluded_files = {
+        ".env", "out.log", "errors.log", "server.log", "meta.json",
+        "credentials.json", "secrets.json", "service-account.json",
+        "service_account.json", "id_rsa", "id_ed25519"
+    }
+    excluded_suffixes = {".pyc", ".pyo", ".pem", ".key", ".p12", ".pfx", ".keystore"}
+    excluded_names = {".mazaji_npm_fingerprint"}
+
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        fd, archive_path = tempfile.mkstemp(prefix="mazaji-project-", suffix=".zip", dir=DATA_DIR)
+        os.close(fd)
+        included = 0
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for current_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+                dirs[:] = [name for name in dirs
+                           if name not in excluded_dirs and not os.path.islink(os.path.join(current_root, name))]
+                rel_dir = os.path.relpath(current_root, root)
+                rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+                for name in files:
+                    source = os.path.join(current_root, name)
+                    if os.path.islink(source) or name in excluded_files or name in excluded_names:
+                        continue
+                    lower = name.lower()
+                    if lower.startswith(".env") and lower not in {".env.example", ".env.sample", ".env.template"}:
+                        continue
+                    if os.path.splitext(lower)[1] in excluded_suffixes or lower.endswith(".replace_tmp"):
+                        continue
+                    rel = f"{rel_dir}/{name}" if rel_dir else name
+                    archive.write(source, rel)
+                    included += 1
+                if rel_dir and not files and not dirs:
+                    archive.writestr(rel_dir.rstrip("/") + "/", "")
+            archive.writestr(
+                "PROJECT_EXPORT_INFO.txt",
+                "تم استثناء ملفات الأسرار (.env ومفاتيح الخصوصية) وبيئات المكتبات والسجلات المؤقتة.\n"
+                "أعد تثبيت الاعتماديات من requirements.txt أو package.json أو composer.json،\n"
+                "وأعد ضبط متغيرات البيئة السرية يدوياً قبل التشغيل.\n"
+            )
+        if included == 0:
+            os.remove(archive_path)
+            return jsonify({"success": False, "message": "المشروع فارغ؛ لا توجد ملفات قابلة للتنزيل"}), 400
+
+        response = send_file(
+            archive_path, as_attachment=True,
+            download_name=(safe_user_filename(srv.get("name", "project")) or "project") + ".zip",
+            mimetype="application/zip", max_age=0
+        )
+        response.call_on_close(lambda path=archive_path: os.path.exists(path) and os.remove(path))
+        return response
+    except Exception as exc:
+        try:
+            if "archive_path" in locals() and os.path.exists(archive_path):
+                os.remove(archive_path)
+        except OSError:
+            pass
+        return jsonify({"success": False, "message": f"فشل تجهيز ZIP: {exc}"}), 500
+
+
 @app.route('/api/files/content/<folder>/<path:filename>')
 def get_file_content(folder, filename):
     if "username" not in session:
@@ -2153,13 +2422,26 @@ def get_file_content(folder, filename):
     if not srv or srv["owner"] != session["username"]:
         return jsonify({"content": ""}), 403
     fpath = safe_relative_path(srv["path"], filename)
-    if not fpath or not os.path.isfile(fpath):
-        return jsonify({"content": "", "message": "الملف غير موجود"}), 404
+    if not fpath or not os.path.isfile(fpath) or os.path.islink(fpath):
+        return jsonify({"content": "", "message": "الملف غير موجود أو غير صالح"}), 404
     try:
-        with open(fpath, 'r', encoding='utf-8', errors='replace') as f:
-            return jsonify({"content": f.read()})
-    except Exception:
-        return jsonify({"content": "[ملف ثنائي]"})
+        project_root = os.path.realpath(srv["path"])
+        real_file = os.path.realpath(fpath)
+        if os.path.commonpath([project_root, real_file]) != project_root:
+            return jsonify({"content": "", "message": "المسار خارج مجلد المشروع"}), 403
+        if os.path.getsize(fpath) > 5 * 1024 * 1024:
+            return jsonify({"content": "", "message": "الملف أكبر من حد المحرر (5MB)؛ نزّله وعدّله خارجياً ثم استخدم تبديل الملف"}), 413
+        with open(fpath, 'rb') as stream:
+            raw = stream.read(5 * 1024 * 1024 + 1)
+        if b"\x00" in raw:
+            return jsonify({"content": "", "message": "هذا ملف ثنائي ولا يمكن تحريره كنص"}), 415
+        try:
+            content = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            return jsonify({"content": "", "message": "ترميز الملف ليس UTF-8؛ نزّله وعدّله خارجياً ثم استخدم تبديل الملف"}), 415
+        return jsonify({"content": content, "filename": filename, "size": len(raw)})
+    except OSError as exc:
+        return jsonify({"content": "", "message": f"تعذرت قراءة الملف: {exc}"}), 500
 
 @app.route('/api/files/save/<folder>/<path:filename>', methods=['POST'])
 def save_file_content(folder, filename):
@@ -2178,6 +2460,225 @@ def save_file_content(folder, filename):
         return jsonify({"success": True, "message": "✅ تم الحفظ"})
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
+
+def _restore_edited_file_backup(target, backup_path):
+    """Restore a saved file through a same-directory temp file (safe across volumes)."""
+    parent = os.path.dirname(target)
+    fd, temp_path = tempfile.mkstemp(prefix=".mazaji-restore-", dir=parent)
+    os.close(fd)
+    try:
+        shutil.copy2(backup_path, temp_path)
+        os.replace(temp_path, target)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _finish_text_file_edit_deploy(folder, target, backup_path, was_running, old_type, old_startup, lock):
+    """Install dependencies, redeploy an edited text file and roll back on failure."""
+    srv = db.get("servers", {}).get(folder)
+    try:
+        if not srv:
+            raise RuntimeError("المشروع لم يعد موجوداً")
+        srv["deploy_status"] = "installing"
+        srv["deploy_message"] = "تم حفظ التعديل؛ جاري فحص الاعتماديات وتجهيز إعادة النشر"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        save_db(db)
+
+        log_path = os.path.join(srv["path"], "out.log")
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(f"\n{'='*55}\n✏️ تعديل وحفظ الملف ثم إعادة النشر: {os.path.relpath(target, srv['path'])}\n")
+            log.flush()
+            if srv.get("website_mode"):
+                _install_website_dependencies(folder, srv)
+            else:
+                auto_install_deps(srv["path"], srv.get("type", "Python"), log, strict=True)
+
+        srv["deploy_status"] = "starting"
+        srv["deploy_message"] = "اكتمل فحص الاعتماديات؛ جاري تشغيل الإصدار المعدّل والتحقق منه"
+        save_db(db)
+        ok, message = start_server_process(folder)
+        if not ok:
+            raise RuntimeError(message)
+
+        if srv.get("website_mode"):
+            report = _diagnose_website(folder)
+            if not report.get("ok"):
+                stop_server_process(folder)
+                raise RuntimeError("فشل فحص الموقع بعد التعديل: " + "؛ ".join(report.get("errors", [])[:4]))
+
+        srv["deploy_status"] = "succeeded"
+        srv["deploy_message"] = "تم حفظ الملف وإعادة نشر المشروع والتحقق من التشغيل بنجاح"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        save_db(db)
+        try:
+            if os.path.exists(backup_path):
+                os.remove(backup_path)
+        except OSError:
+            pass
+    except Exception as exc:
+        rollback_message = ""
+        try:
+            if os.path.exists(backup_path) and os.path.isfile(target):
+                _restore_edited_file_backup(target, backup_path)
+                srv["type"] = old_type
+                srv["startup_file"] = old_startup
+                save_db(db)
+                rollback_message = "تمت استعادة محتوى الملف السابق"
+                log_path = os.path.join(srv["path"], "out.log")
+                with open(log_path, "a", encoding="utf-8") as log:
+                    if srv.get("website_mode"):
+                        _install_website_dependencies(folder, srv)
+                    else:
+                        auto_install_deps(srv["path"], old_type, log, strict=False)
+                if was_running:
+                    ok, previous_message = start_server_process(folder)
+                    rollback_message += " وإعادة تشغيل النسخة السابقة" if ok else "، لكن تعذرت إعادة تشغيل النسخة السابقة: " + previous_message
+            else:
+                rollback_message = "تعذر العثور على نسخة احتياطية صالحة لاسترجاع الملف"
+        except Exception as rollback_exc:
+            rollback_message = f"فشل استرجاع النسخة السابقة: {rollback_exc}"
+
+        if srv:
+            srv["deploy_status"] = "failed"
+            srv["deploy_message"] = f"فشلت إعادة النشر: {exc}. {rollback_message}"
+            srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+            save_db(db)
+            try:
+                with open(os.path.join(srv["path"], "errors.log"), "a", encoding="utf-8") as error_log:
+                    error_log.write("\n❌ " + srv["deploy_message"] + "\n")
+            except Exception:
+                pass
+        try:
+            if os.path.exists(backup_path):
+                os.remove(backup_path)
+        except OSError:
+            pass
+    finally:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
+
+
+@app.route('/api/files/save-and-deploy/<folder>/<path:filename>', methods=['POST'])
+def save_file_and_deploy(folder, filename):
+    """Save edited text atomically, then reinstall dependencies and redeploy the project."""
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db.get("servers", {}).get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+
+    target = safe_relative_path(srv.get("path", ""), filename)
+    if not target or not os.path.isfile(target) or os.path.islink(target):
+        return jsonify({"success": False, "message": "الملف الأصلي غير موجود أو غير صالح للتحرير"}), 404
+    try:
+        project_root = os.path.realpath(srv["path"])
+        real_file = os.path.realpath(target)
+        if os.path.commonpath([project_root, real_file]) != project_root:
+            return jsonify({"success": False, "message": "المسار خارج مجلد المشروع"}), 403
+    except (OSError, ValueError):
+        return jsonify({"success": False, "message": "تعذر التحقق من مسار الملف"}), 400
+
+    data = request.get_json(silent=True) or {}
+    content = data.get("content")
+    if not isinstance(content, str):
+        return jsonify({"success": False, "message": "محتوى الملف غير صالح"}), 400
+    encoded = content.encode("utf-8")
+    if len(encoded) > 5 * 1024 * 1024:
+        return jsonify({"success": False, "message": "حجم التعديل يتجاوز حد المحرر (5MB)"}), 413
+    try:
+        with open(target, "rb") as stream:
+            old_bytes = stream.read(5 * 1024 * 1024 + 1)
+        if len(old_bytes) > 5 * 1024 * 1024 or b"\x00" in old_bytes:
+            return jsonify({"success": False, "message": "هذا الملف ليس ملفاً نصياً صالحاً للتحرير"}), 415
+        old_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return jsonify({"success": False, "message": "ترميز الملف غير مدعوم في المحرر"}), 415
+    except OSError as exc:
+        return jsonify({"success": False, "message": f"تعذرت قراءة الملف: {exc}"}), 500
+
+    lock = _file_replace_lock(folder)
+    if not lock.acquire(blocking=False):
+        return jsonify({"success": False, "message": "هناك عملية تعديل أو استبدال أو إعادة نشر جارية لهذا المشروع"}), 409
+
+    backup_path = None
+    lock_transferred = False
+    was_running = srv.get("status") == "Running"
+    old_type = srv.get("type", "Python")
+    old_startup = srv.get("startup_file", "")
+    try:
+        if srv.get("deploy_status") in {"queued", "installing", "starting"}:
+            return jsonify({"success": False, "message": "انتظر انتهاء عملية النشر الحالية"}), 409
+        if was_running and not stop_server_process(folder):
+            return jsonify({"success": False, "message": "تعذر إيقاف المشروع بأمان؛ لم يتم حفظ التعديل"}), 409
+
+        os.makedirs(DATA_DIR, exist_ok=True)
+        fd, backup_path = tempfile.mkstemp(prefix="mazaji-edit-backup-", dir=DATA_DIR)
+        os.close(fd)
+        shutil.copy2(target, backup_path)
+
+        fd, temp_path = tempfile.mkstemp(prefix=".mazaji-edit-", dir=os.path.dirname(target))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.chmod(temp_path, stat.S_IMODE(os.stat(target).st_mode))
+            except OSError:
+                pass
+            os.replace(temp_path, target)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        if not srv.get("website_mode"):
+            auto_detect_server_type(srv["path"], srv)
+        srv["deploy_status"] = "queued"
+        srv["deploy_message"] = "تم حفظ محتوى الملف ذرياً؛ جاري تجهيز إعادة النشر"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        srv.pop("website_diagnostics", None)
+        save_db(db)
+
+        worker = threading.Thread(
+            target=_finish_text_file_edit_deploy,
+            args=(folder, target, backup_path, was_running, old_type, old_startup, lock),
+            daemon=True,
+            name=f"mazaji-edit-deploy-{folder}"
+        )
+        worker.start()
+        lock_transferred = True
+        backup_path = None
+        return jsonify({
+            "success": True,
+            "queued": True,
+            "message": "تم حفظ التعديل؛ جاري فحص المكتبات وإعادة نشر المشروع والتحقق من عمله",
+            "filename": filename
+        }), 202
+    except Exception as exc:
+        if backup_path and os.path.exists(backup_path):
+            try:
+                _restore_edited_file_backup(target, backup_path)
+                os.remove(backup_path)
+            except Exception:
+                pass
+        srv["type"] = old_type
+        srv["startup_file"] = old_startup
+        if was_running and srv.get("status") != "Running":
+            try:
+                start_server_process(folder)
+            except Exception:
+                pass
+        return jsonify({"success": False, "message": f"فشل حفظ الملف وتجهيز إعادة النشر: {exc}"}), 500
+    finally:
+        if not lock_transferred:
+            try:
+                lock.release()
+            except RuntimeError:
+                pass
+
 
 @app.route('/api/files/upload/<folder>', methods=['POST'])
 def upload_files(folder):
@@ -2447,7 +2948,7 @@ def _install_website_dependencies(folder, srv):
                 package = json.load(f)
             _install_node_dependencies(site_root, log)
             scripts = package.get("scripts", {}) or {}
-            if scripts.get("build") and not scripts.get("start") and not scripts.get("dev"):
+            if scripts.get("build") and not scripts.get("start"):
                 npm = shutil.which("npm")
                 if not npm:
                     raise RuntimeError("npm غير متوفر على الاستضافة لتنفيذ build")
@@ -2530,6 +3031,144 @@ def _set_provision_state(srv, state, message):
     save_db(db)
 
 
+def _diagnose_website(folder):
+    """Run server-side smoke tests for the homepage, assets, navigation and proxy.
+
+    This is not a replacement for a real browser test: JavaScript hydration,
+    credentials and third-party services still require an actual browser/user flow.
+    """
+    srv = db["servers"].get(folder)
+    if not srv or not srv.get("website_mode"):
+        return {"ok": False, "errors": ["بيانات الموقع غير موجودة"], "warnings": [], "checks": []}
+
+    port = int(srv.get("port") or 0)
+    base = f"http://127.0.0.1:{port}/"
+    checks, errors, warnings = [], [], []
+    try:
+        response = requests.get(base, timeout=8, allow_redirects=True)
+        status = int(response.status_code)
+        content_type = response.headers.get("Content-Type", "").lower()
+        body = response.text[:2_000_000] if ("text" in content_type or "json" in content_type or not content_type) else ""
+        checks.append({"name": "homepage", "status": status, "ok": 200 <= status < 400,
+                       "detail": f"HTTP {status} {content_type}".strip()})
+        if not (200 <= status < 400):
+            errors.append(f"الصفحة الرئيسية ترجع HTTP {status}")
+        if not body and "text/html" in content_type:
+            errors.append("الصفحة الرئيسية فارغة")
+
+        if "html" in content_type or "<html" in body[:1000].lower() or "<!doctype html" in body[:1000].lower():
+            inspector = _WebsiteHTMLInspector()
+            try:
+                inspector.feed(body)
+                inspector.close()
+            except Exception as exc:
+                warnings.append(f"تعذر تحليل HTML بالكامل: {exc}")
+
+            visible_text = " ".join(inspector.text_parts).strip()
+            if not visible_text and inspector.script_count == 0:
+                errors.append("محتوى HTML لا يحتوي نصاً أو JavaScript؛ احتمال صفحة بيضاء")
+            elif not visible_text and inspector.script_count:
+                warnings.append("الصفحة تعتمد على JavaScript لعرض المحتوى؛ فحص الخادم لا يستطيع تأكيد اكتمال العرض داخل المتصفح")
+
+            unique_assets = []
+            seen = set()
+            for raw, kind in inspector.assets:
+                absolute = urljoin(response.url, raw)
+                parsed = urlparse(absolute)
+                root_host = urlparse(response.url).netloc
+                if parsed.scheme not in ("http", "https") or parsed.netloc != root_host:
+                    continue
+                clean_url = absolute.split("#", 1)[0]
+                if clean_url not in seen:
+                    unique_assets.append((clean_url, kind))
+                    seen.add(clean_url)
+            for asset_url, kind in unique_assets[:30]:
+                try:
+                    asset_response = requests.get(asset_url, timeout=5, allow_redirects=True, stream=True)
+                    asset_status = int(asset_response.status_code)
+                    asset_response.close()
+                    good = 200 <= asset_status < 400
+                    checks.append({"name": "asset", "url": asset_url, "status": asset_status, "ok": good})
+                    if not good:
+                        message = f"ملف موقع لا يعمل (HTTP {asset_status}): {urlparse(asset_url).path}"
+                        if kind == "critical":
+                            errors.append(message)
+                        else:
+                            warnings.append(message)
+                except Exception as exc:
+                    message = f"تعذر فحص ملف الموقع {urlparse(asset_url).path}: {exc}"
+                    if kind == "critical": errors.append(message)
+                    else: warnings.append(message)
+
+            # Basic navigation smoke test: GET only; never submit forms or credentials.
+            nav_targets = []
+            for raw in inspector.links + inspector.forms:
+                if not raw or raw.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+                    continue
+                absolute = urljoin(response.url, raw)
+                parsed = urlparse(absolute)
+                if parsed.scheme in ("http", "https") and parsed.netloc == urlparse(response.url).netloc:
+                    path = parsed.path or "/"
+                    if path not in nav_targets and path != urlparse(response.url).path:
+                        nav_targets.append(path)
+            for target_path in nav_targets[:12]:
+                try:
+                    nav_response = requests.get(urljoin(response.url, target_path), timeout=5,
+                                                allow_redirects=True, stream=True)
+                    nav_status = int(nav_response.status_code)
+                    nav_response.close()
+                    checks.append({"name": "navigation", "path": target_path,
+                                   "status": nav_status, "ok": 200 <= nav_status < 500})
+                    if nav_status >= 500:
+                        errors.append(f"صفحة داخلية تتعطل {target_path} (HTTP {nav_status})")
+                    elif nav_status == 404:
+                        warnings.append(f"رابط داخلي غير موجود: {target_path}")
+                except Exception as exc:
+                    warnings.append(f"تعذر فحص الصفحة {target_path}: {exc}")
+
+            login_targets = [p for p in nav_targets if re.search(r"login|signin|sign-in|account|auth", p, re.I)]
+            for login_path in login_targets[:3]:
+                checks.append({"name": "login_route", "path": login_path,
+                               "detail": "تم فحص GET فقط؛ لم يتم إرسال بيانات دخول"})
+
+        # Exercise the same public proxy URL used by the browser, not just the app's port.
+        try:
+            with app.test_client() as client:
+                proxy_response = client.get(f"/site/{quote(folder, safe='')}/", follow_redirects=True)
+                proxy_ok = 200 <= proxy_response.status_code < 400 and len(proxy_response.data) > 0
+                checks.append({"name": "public_proxy", "status": proxy_response.status_code, "ok": proxy_ok})
+                if not proxy_ok:
+                    errors.append(f"رابط الموقع العام عبر لوحة مزاجي لا يعمل (HTTP {proxy_response.status_code})")
+        except Exception as exc:
+            errors.append(f"فشل اختبار رابط الموقع العام: {exc}")
+
+        log_text = _current_run_log(os.path.join(srv["path"], "errors.log"), 120) + "\n" + _current_run_log(os.path.join(srv["path"], "out.log"), 120)
+        for pattern, message in (
+            (r"ModuleNotFoundError|No module named", "يوجد خطأ مكتبة Python مفقودة في سجل التشغيل"),
+            (r"Cannot find module|ERR_MODULE_NOT_FOUND", "يوجد اعتماد Node.js مفقود في سجل التشغيل"),
+            (r"PHP Fatal error|Parse error:", "يوجد خطأ PHP قاتل في سجل التشغيل"),
+            (r"Traceback \(most recent call last\)\:", "ظهر Traceback في سجل التشغيل"),
+        ):
+            if re.search(pattern, log_text, re.I):
+                errors.append(message)
+
+    except Exception as exc:
+        errors.append(f"فشل فحص الموقع: {exc}")
+
+    report = {
+        "ok": not errors,
+        "checks": checks,
+        "errors": list(dict.fromkeys(errors)),
+        "warnings": list(dict.fromkeys(warnings)),
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+        "browser_runtime_verified": False,
+        "note": "تم فحص HTTP والصفحة والملفات والروابط ورابط البروكسي. لم يتم تسجيل دخول فعلي أو تنفيذ JavaScript داخل متصفح حقيقي."
+    }
+    srv["website_diagnostics"] = report
+    save_db(db)
+    return report
+
+
 def _provision_website(folder):
     srv = db["servers"].get(folder)
     if not srv:
@@ -2543,7 +3182,17 @@ def _provision_website(folder):
         if not ok:
             _set_provision_state(srv, "failed", message)
             return
-        _set_provision_state(srv, "running", "الموقع يعمل وتم التأكد من استجابة منفذه")
+        report = _diagnose_website(folder)
+        if not report.get("ok"):
+            stop_server_process(folder)
+            details = "؛ ".join(report.get("errors", [])[:4])
+            _set_provision_state(srv, "failed", "فشل فحص الموقع بعد التشغيل: " + details)
+            return
+        warning_count = len(report.get("warnings", []))
+        summary = "الموقع يعمل واجتاز فحوصات HTTP والملفات والروابط"
+        if warning_count:
+            summary += f" مع {warning_count} تحذير؛ راجع تقرير الفحص"
+        _set_provision_state(srv, "running", summary)
     except Exception as exc:
         srv["status"] = "Stopped"
         srv["pid"] = None
@@ -2671,7 +3320,8 @@ def website_provision_status(folder):
         "status": status,
         "message": srv.get("provision_message", ""),
         "server_status": srv.get("status", "Stopped"),
-        "runtime": srv.get("website_runtime")
+        "runtime": srv.get("website_runtime"),
+        "diagnostics": srv.get("website_diagnostics", {})
     }
     if status == "running" and srv.get("status") == "Running" and srv.get("website_mode"):
         result["url"] = f"{request.host_url.rstrip('/')}/site/{quote(folder, safe='')}/"
@@ -2680,19 +3330,27 @@ def website_provision_status(folder):
 
 @app.route('/api/files/clear/<folder>', methods=['POST'])
 def clear_all_project_files(folder):
-    """Remove every file and folder inside the selected server workspace, not app/runtime data."""
-    data = request.get_json(silent=True) or {}
-    if data.get("confirm") != "DELETE_ALL_FILES":
-        return jsonify({"success": False, "message": "يلزم تأكيد عملية حذف الكل"}), 400
+    """Remove every entry in the selected workspace without touching hosting/system storage."""
     if "username" not in session:
         return jsonify({"success": False, "message": "غير مصرح"}), 401
     srv = db["servers"].get(folder)
     if not srv or srv.get("owner") != session["username"]:
         return jsonify({"success": False, "message": "غير مصرح"}), 403
-    root = os.path.abspath(srv.get("path", ""))
-    expected = os.path.abspath(_safe_server_dir(srv.get("owner"), folder) or "")
-    users_root = os.path.abspath(USERS_DIR)
+    data = request.get_json(silent=True) or {}
+    if data.get("confirm") != "DELETE_ALL_FILES":
+        return jsonify({"success": False, "message": "يلزم تأكيد عملية حذف الكل"}), 400
+
+    operation_lock = _file_replace_lock(folder)
+    if not operation_lock.acquire(blocking=False):
+        return jsonify({"success": False, "message": "هناك عملية استبدال أو إعادة نشر جارية؛ لم يتم حذف أي ملف"}), 409
     try:
+        if srv.get("deploy_status") in {"queued", "installing", "starting"}:
+            return jsonify({"success": False, "message": "انتظر انتهاء إعادة النشر قبل حذف المشروع"}), 409
+
+        root = os.path.abspath(srv.get("path", ""))
+        expected_path = _safe_server_dir(srv.get("owner"), folder)
+        expected = os.path.abspath(expected_path) if expected_path else ""
+        users_root = os.path.abspath(USERS_DIR)
         if not expected or os.path.normcase(root) != os.path.normcase(expected):
             return jsonify({"success": False, "message": "تم رفض المسار لحماية ملفات الاستضافة الأساسية"}), 400
         if os.path.commonpath([users_root, root]) != users_root or root == users_root:
@@ -2734,7 +3392,7 @@ def clear_all_project_files(folder):
         srv.pop("process_cwd", None)
         srv["startup_file"] = ""
         srv["type"] = "Python"
-        for key in ("website_mode", "website_runtime", "website_framework", "site_root", "website_project_root", "site_entrypoint", "provision_status", "provision_message", "provision_updated_at"):
+        for key in ("website_mode", "website_runtime", "website_framework", "site_root", "website_project_root", "site_entrypoint", "provision_status", "provision_message", "provision_updated_at", "website_diagnostics", "deploy_status", "deploy_message", "deploy_updated_at"):
             srv.pop(key, None)
         save_db(db)
         return jsonify({
@@ -2746,6 +3404,8 @@ def clear_all_project_files(folder):
         })
     except Exception as exc:
         return jsonify({"success": False, "message": f"فشل حذف الكل: {exc}"}), 500
+    finally:
+        operation_lock.release()
 
 
 @app.route('/api/server/auto-upload', methods=['POST'])
@@ -2855,55 +3515,166 @@ def auto_create_server_from_upload():
         shutil.rmtree(path, ignore_errors=True)
         return jsonify({"success": False, "message": f"فشل إنشاء السيرفر: {e}"}), 500
 
+def _finish_file_replace(folder, target, backup_path, was_running, old_type, old_startup):
+    srv = db["servers"].get(folder)
+    if not srv:
+        return
+    try:
+        srv["deploy_status"] = "installing"
+        srv["deploy_message"] = "تم استبدال الملف؛ جاري تثبيت الاعتماديات وفحص المشروع"
+        save_db(db)
+        log_path = os.path.join(srv["path"], "out.log")
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(f"\n{'='*55}\n🔁 إعادة نشر بعد استبدال ملف: {os.path.relpath(target, srv['path'])}\n")
+            log.flush()
+            if srv.get("website_mode"):
+                _install_website_dependencies(folder, srv)
+            else:
+                auto_install_deps(srv["path"], srv.get("type", "Python"), log, strict=True)
+
+        srv["deploy_status"] = "starting"
+        srv["deploy_message"] = "اكتمل تثبيت الاعتماديات؛ جاري نشر الإصدار الجديد والتحقق من عمله"
+        save_db(db)
+        ok, message = start_server_process(folder)
+        if not ok:
+            raise RuntimeError(message)
+        if srv.get("website_mode"):
+            report = _diagnose_website(folder)
+            if not report.get("ok"):
+                stop_server_process(folder)
+                raise RuntimeError("فشل اختبار الموقع بعد إعادة النشر: " + "؛ ".join(report.get("errors", [])[:4]))
+        srv["deploy_status"] = "succeeded"
+        srv["deploy_message"] = "تم استبدال الملف وتثبيت الاعتماديات ونشر الإصدار الجديد والتحقق من التشغيل"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        save_db(db)
+        try:
+            if os.path.exists(backup_path):
+                os.remove(backup_path)
+        except OSError:
+            pass
+    except Exception as exc:
+        rollback_message = ""
+        try:
+            if os.path.exists(backup_path):
+                os.replace(backup_path, target)
+                srv["type"] = old_type
+                srv["startup_file"] = old_startup
+                save_db(db)
+                rollback_message = "تمت استعادة الملف القديم"
+                log_path = os.path.join(srv["path"], "out.log")
+                with open(log_path, "a", encoding="utf-8") as log:
+                    if srv.get("website_mode"):
+                        _install_website_dependencies(folder, srv)
+                    else:
+                        auto_install_deps(srv["path"], srv.get("type", old_type), log, strict=False)
+                if was_running:
+                    ok, start_message = start_server_process(folder)
+                    rollback_message += " وإعادة تشغيل النسخة السابقة" if ok else " لكن تعذرت إعادة تشغيل النسخة السابقة: " + start_message
+            else:
+                rollback_message = "تعذر العثور على النسخة الاحتياطية"
+        except Exception as rollback_exc:
+            rollback_message = f"فشل الاسترجاع: {rollback_exc}"
+        srv["deploy_status"] = "failed"
+        srv["deploy_message"] = f"فشلت إعادة النشر: {exc}. {rollback_message}"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        save_db(db)
+        try:
+            with open(os.path.join(srv["path"], "errors.log"), "a", encoding="utf-8") as error_log:
+                error_log.write("\n❌ " + srv["deploy_message"] + "\n")
+        except Exception:
+            pass
+
+
 @app.route('/api/files/replace/<folder>/<path:filename>', methods=['POST'])
 def replace_file(folder, filename):
-    """استبدال ملف موجود مباشرة بدون حذفه أولاً."""
+    """Atomically replace one existing file, install dependencies and redeploy if it was running."""
     if "username" not in session:
         return jsonify({"success": False, "message": "غير مصرح"}), 401
     srv = db["servers"].get(folder)
-    if not srv or srv["owner"] != session["username"]:
+    if not srv or srv.get("owner") != session["username"]:
         return jsonify({"success": False, "message": "غير مصرح"}), 403
-    if not filename or filename.startswith('/'):
-        return jsonify({"success": False, "message": "اسم ملف غير صالح"}), 400
     target = safe_relative_path(srv["path"], filename)
-    if not target:
-        return jsonify({"success": False, "message": "اسم ملف غير صالح"}), 400
-    if os.path.isdir(target):
-        return jsonify({"success": False, "message": "لا يمكن استبدال مجلد"}), 400
-    if not os.path.exists(target):
-        return jsonify({"success": False, "message": "الملف الأصلي غير موجود"}), 404
-    new_file = request.files.get('file')
+    if not target or not os.path.isfile(target) or os.path.islink(target):
+        return jsonify({"success": False, "message": "الملف الأصلي غير موجود أو غير صالح للاستبدال"}), 404
+    new_file = request.files.get("file")
     if not new_file or not new_file.filename:
         return jsonify({"success": False, "message": "اختر الملف الجديد أولاً"}), 400
+
+    lock = _file_replace_lock(folder)
+    if not lock.acquire(blocking=False):
+        return jsonify({"success": False, "message": "هناك عملية تعديل/إعادة نشر جارية لهذا المشروع"}), 409
+    backup_path = None
+    was_running = srv.get("status") == "Running"
+    old_type = srv.get("type", "Python")
+    old_startup = srv.get("startup_file", "")
     try:
-        # نكتب إلى ملف مؤقت ثم نستبدل الملف ذرياً، حتى لا يبقى الملف ناقصاً إذا انقطع الرفع.
-        temp_path = target + '.replace_tmp'
-        new_file.save(temp_path)
-        os.replace(temp_path, target)
-
-        # إذا كان الملف المستبدل هو ملف التشغيل، أبقِ startup_file كما هو.
-        auto_detect_server_type(srv["path"], srv)
-        save_db(db)
-
-        # إعادة تثبيت الاعتمادات عند استبدال ملف Python/Node/PHP، في حال تغيّرت المتطلبات.
-        log_path = os.path.join(srv["path"], "out.log")
-        threading.Thread(
-            target=_auto_install_after_upload,
-            args=(srv["path"], srv.get("type", "Python"), log_path),
-            daemon=True
-        ).start()
-
-        return jsonify({
-            "success": True,
-            "message": f"✅ تم استبدال {filename} بنجاح"
-        })
-    except Exception as e:
+        if srv.get("deploy_status") in {"queued", "installing", "starting"}:
+            return jsonify({"success": False, "message": "انتظر انتهاء إعادة النشر الحالية"}), 409
+        if was_running and not stop_server_process(folder):
+            return jsonify({"success": False, "message": "تعذر إيقاف المشروع بأمان؛ لم يتم استبدال الملف"}), 409
+        fd, backup_path = tempfile.mkstemp(prefix="mazaji-file-backup-", dir=DATA_DIR)
+        os.close(fd)
+        shutil.copy2(target, backup_path)
+        fd, temp_path = tempfile.mkstemp(prefix=".mazaji-replace-", dir=os.path.dirname(target))
+        os.close(fd)
         try:
+            new_file.save(temp_path)
+            os.replace(temp_path, target)
+        finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-        except Exception:
-            pass
-        return jsonify({"success": False, "message": f"فشل الاستبدال: {e}"}), 500
+
+        auto_detect_server_type(srv["path"], srv)
+        srv["deploy_status"] = "queued"
+        srv["deploy_message"] = "تم حفظ الملف الجديد؛ بانتظار تثبيت الاعتماديات"
+        srv["deploy_updated_at"] = datetime.now().isoformat(timespec="seconds")
+        srv.pop("website_diagnostics", None)
+        save_db(db)
+        worker = threading.Thread(
+            target=_finish_file_replace,
+            args=(folder, target, backup_path, was_running, old_type, old_startup),
+            daemon=True
+        )
+        worker.start()
+        backup_path = None  # worker owns and removes/restores it
+        return jsonify({
+            "success": True, "queued": True,
+            "message": "تم حفظ الملف الجديد؛ يجري الآن تثبيت الاعتماديات وإعادة النشر والتحقق",
+            "filename": filename
+        }), 202
+    except Exception as exc:
+        if backup_path and os.path.exists(backup_path):
+            try:
+                shutil.copy2(backup_path, target)
+                os.remove(backup_path)
+            except OSError:
+                pass
+        srv["type"] = old_type
+        srv["startup_file"] = old_startup
+        if was_running and srv.get("status") != "Running":
+            try:
+                start_server_process(folder)
+            except Exception:
+                pass
+        return jsonify({"success": False, "message": f"فشل استبدال الملف: {exc}"}), 500
+    finally:
+        lock.release()
+
+
+@app.route('/api/files/replace-status/<folder>', methods=['GET'])
+def file_replace_status(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db["servers"].get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    return jsonify({
+        "success": True,
+        "status": srv.get("deploy_status", "idle"),
+        "message": srv.get("deploy_message", ""),
+        "server_status": srv.get("status", "Stopped"),
+        "diagnostics": srv.get("website_diagnostics", {})
+    })
 
 
 @app.route('/api/files/rename/<folder>', methods=['POST'])
@@ -3002,6 +3773,29 @@ def delete_files(folder):
         save_db(db)
         return jsonify({"success": True, "message": f"🗑 تم حذف {deleted} ملف"})
     return jsonify({"success": False, "message": "فشل الحذف"})
+
+@app.route('/api/files/create-folder/<folder>', methods=['POST'])
+def create_folder_api(folder):
+    if "username" not in session:
+        return jsonify({"success": False, "message": "غير مصرح"}), 401
+    srv = db["servers"].get(folder)
+    if not srv or srv.get("owner") != session["username"]:
+        return jsonify({"success": False, "message": "غير مصرح"}), 403
+    data = request.get_json(silent=True) or {}
+    name = safe_user_filename((data.get("name") or "").strip())
+    if not name:
+        return jsonify({"success": False, "message": "اسم المجلد غير صالح"}), 400
+    target = safe_child_path(srv["path"], name)
+    if not target:
+        return jsonify({"success": False, "message": "مسار المجلد غير صالح"}), 400
+    if os.path.exists(target):
+        return jsonify({"success": False, "message": "يوجد ملف أو مجلد بهذا الاسم"}), 409
+    try:
+        os.makedirs(target, exist_ok=False)
+        return jsonify({"success": True, "message": f"تم إنشاء المجلد {name}", "name": name})
+    except Exception as exc:
+        return jsonify({"success": False, "message": f"فشل إنشاء المجلد: {exc}"}), 500
+
 
 @app.route('/api/files/create/<folder>', methods=['POST'])
 def create_file_api(folder):

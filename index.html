@@ -983,6 +983,7 @@
                 <button class="glow-btn" onclick="showCreateFileModal()" style="background:#2d7aff;"><i class="fas fa-file"></i> ملف جديد</button>
                 <button class="glow-btn" onclick="installPackages()" style="background:#2d7aff;"><i class="fas fa-cube"></i> تثبيت المكتبات</button>
                 <button class="glow-btn" onclick="showCreateFolderModal()" style="background:#2d7aff;"><i class="fas fa-folder-plus"></i> مجلد جديد</button>
+                <button class="glow-btn" id="downloadProjectBtn" onclick="downloadProjectZip()" style="background:linear-gradient(135deg,#0f766e,#0891b2);border:1px solid #22d3ee;color:#fff;"><i class="fas fa-file-zipper"></i> تحميل المشروع</button>
                 <button class="glow-btn" id="clearAllFilesBtn" onclick="clearAllProjectFiles()" style="background:linear-gradient(135deg,#b91c1c,#ef4444);border:1px solid #fb7185;color:#fff;"><i class="fas fa-trash-alt"></i> حذف الكل</button>
             </div>
             <div class="files-list-wrap" id="filesList"></div>
@@ -1090,7 +1091,21 @@
 <!-- مودال التقدم -->
 <div id="createProgressModal" class="modal"><div class="modal-content"><div id="createLoading"><div class="spinner"></div><p style="text-align:center;">⏳ جاري إنشاء الخادم...</p></div><div id="createSuccess" style="display:none; text-align:center;"><i class="fas fa-check-circle" style="font-size:3rem; color:#00ff88;"></i><p style="margin:16px 0;">تم إنشاء الخادم بنجاح!</p><button class="btn-success" onclick="closeCreateProgressModal(); loadServers();">الانتقال إلى السيرفرات</button></div></div></div>
 
-<div id="editorModal" class="modal"><div class="modal-content"><textarea id="editorArea" rows="12" style="width:100%; background:#010409; border:1px solid #2d7aff; border-radius:16px; padding:12px; color:white; font-family:monospace;"></textarea><button class="glow-btn" style="width:100%; margin-top:16px;" onclick="saveFile()">حفظ</button></div></div>
+<div id="editorModal" class="modal"><div class="modal-content" style="width:min(960px,96vw);max-height:92vh;overflow:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
+        <h3 style="margin:0;color:#60a5fa"><i class="fas fa-pen-to-square"></i> تعديل الملف</h3>
+        <button type="button" onclick="closeFileEditor()" style="background:transparent;border:0;color:#cbd5e1;font-size:1.25rem;cursor:pointer;">✕</button>
+    </div>
+    <div id="editorFileName" style="direction:ltr;text-align:left;font-family:monospace;color:#67e8f9;font-size:.85rem;margin-bottom:10px;overflow-wrap:anywhere;"></div>
+    <div id="editorSecurityNote" style="display:none;padding:10px 12px;margin-bottom:10px;border-radius:10px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;font-size:.82rem;line-height:1.7;">هذا الملف قد يحتوي على مفاتيح أو كلمات مرور. لا تشارك محتواه مع أي شخص، وبعد الحفظ وإعادة النشر ستُحمّل القيم الجديدة عند تشغيل المشروع.</div>
+    <textarea id="editorArea" rows="18" spellcheck="false" autocapitalize="off" autocomplete="off" style="width:100%;min-height:48vh;resize:vertical;box-sizing:border-box;background:#010409;border:1px solid #2d7aff;border-radius:16px;padding:14px;color:white;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;direction:ltr;text-align:left;tab-size:4;line-height:1.55;white-space:pre;overflow:auto;"></textarea>
+    <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;">
+        <button id="saveFileBtn" class="glow-btn" style="flex:1;min-width:130px;" onclick="saveFile()"><i class="fas fa-floppy-disk"></i> حفظ فقط</button>
+        <button id="saveDeployFileBtn" class="glow-btn" style="flex:1;min-width:190px;background:linear-gradient(135deg,#047857,#059669);border:1px solid #34d399;color:#fff;" onclick="saveFileAndRedeploy()"><i class="fas fa-cloud-arrow-up"></i> حفظ وإعادة نشر</button>
+        <button class="glow-btn" style="background:#374151;min-width:100px;" onclick="closeFileEditor()">إلغاء</button>
+    </div>
+    <div id="editorDeployStatus" style="display:none;margin-top:12px;padding:10px;border-radius:10px;background:rgba(59,130,246,.12);color:#bfdbfe;line-height:1.7;font-size:.83rem;"></div>
+</div></div>
 
 <!-- Rename Modal -->
 <div id="renameModal" class="rename-modal">
@@ -1115,11 +1130,12 @@
 
 <script>
     let currentServer = null, polling = null, currentFile = null, confirmAction = null, selectedPlan = null;
+    const encodeFilePath = value => String(value || '').split('/').map(part => encodeURIComponent(part)).join('/');
 
     const showToast = (msg, type='info') => { const t = document.getElementById('toast'); t.innerHTML = `<i class="fas ${type==='success'?'fa-check-circle':type==='error'?'fa-exclamation-circle':'fa-info-circle'}"></i> ${msg}`; t.style.display='block'; setTimeout(()=>t.style.display='none',3000); };
-    const showConfirm = (msg, cb) => { document.getElementById('confirmMsg').innerText = msg; confirmAction = cb; document.getElementById('confirmModal').classList.add('active'); };
-    const closeConfirm = () => { document.getElementById('confirmModal').classList.remove('active'); confirmAction = null; };
-    document.getElementById('confirmYesBtn').onclick = () => { if(confirmAction) { confirmAction(); } closeConfirm(); };
+    const showConfirm = (msg, cb, yesLabel='تأكيد') => { document.getElementById('confirmMsg').innerText = msg; confirmAction = cb; document.getElementById('confirmYesBtn').textContent = yesLabel; document.getElementById('confirmModal').classList.add('active'); };
+    const closeConfirm = () => { document.getElementById('confirmModal').classList.remove('active'); confirmAction = null; document.getElementById('confirmYesBtn').textContent = 'تأكيد'; };
+    document.getElementById('confirmYesBtn').onclick = () => { const action = confirmAction; closeConfirm(); if(action) Promise.resolve().then(action).catch(e => showToast(e?.message || 'تعذر تنفيذ العملية', 'error')); };
 
     // القائمة الجانبية (هامبرغر)
     const sidebar = document.getElementById('sidebar'), overlay = document.getElementById('sidebarOverlay');
@@ -1339,11 +1355,46 @@
         }
     }
 
-    // ===== حذف جميع ملفات ومجلدات المشروع الحالي =====
-    async function clearAllProjectFiles() {
+    // ===== تنزيل نسخة ZIP للمشروع الحالي =====
+    async function downloadProjectZip() {
         if(!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
-        const typed = window.prompt('تحذير: سيتم إيقاف المشروع وحذف كل ملف ومجلد داخله، بما فيها الملفات المخفية وبيئة المكتبات.\n\nاكتب العبارة التالية للتأكيد: حذف الكل');
-        if(typed !== 'حذف الكل') { showToast('تم إلغاء عملية الحذف', 'info'); return; }
+        const button = document.getElementById('downloadProjectBtn');
+        const oldLabel = button?.innerHTML;
+        if(button) { button.disabled = true; button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> تجهيز ZIP...'; }
+        try {
+            const response = await fetch(`/api/server/download/${encodeURIComponent(currentServer.folder)}`, {credentials:'same-origin'});
+            if(!response.ok) {
+                let detail = {};
+                try { detail = await response.json(); } catch (_) {}
+                throw new Error(detail.message || `فشل تنزيل المشروع (HTTP ${response.status})`);
+            }
+            const blob = await response.blob();
+            if(!blob.size || (response.headers.get('content-type') || '').includes('application/json'))
+                throw new Error('الخادم لم يُرجع ملف ZIP صالحاً');
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `${(currentServer.name || 'project').replace(/[\\/:*?"<>|]/g, '_')}.zip`;
+            link.rel = 'noopener';
+            document.body.appendChild(link); link.click(); link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
+            showToast(`✅ تم تجهيز ملف ZIP (${(blob.size / 1024 / 1024).toFixed(2)} MB) وبدء تنزيله`, 'success');
+        } catch(e) {
+            showToast(e.message || 'فشل تنزيل المشروع', 'error');
+        } finally {
+            if(button) { button.disabled = false; button.innerHTML = oldLabel || '<i class="fas fa-file-zipper"></i> تحميل المشروع'; }
+        }
+    }
+
+    // ===== حذف جميع ملفات ومجلدات المشروع الحالي =====
+    function clearAllProjectFiles() {
+        if(!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        const projectName = currentServer.name || currentServer.folder;
+        showConfirm(`هل أنت متأكد من حذف جميع الملفات والمجلدات داخل المشروع «${projectName}»؟\n\nسيتم إيقاف المشروع أولاً، ولا يمكن التراجع عن الحذف.`,
+            () => executeClearAllProjectFiles(), 'حذف الكل');
+    }
+
+    async function executeClearAllProjectFiles() {
         const button = document.getElementById('clearAllFilesBtn');
         if(button) button.disabled = true;
         showToast('⏳ جاري إيقاف المشروع وتفريغ جميع الملفات والمجلدات...');
@@ -1369,6 +1420,7 @@
             if(button) button.disabled = false;
         }
     }
+
 
     // ===== رفع ملف وإنشاء سيرفر تلقائياً =====
     async function autoCreateServer(file) {
@@ -1670,7 +1722,7 @@
                         <div class="file-info"><div class="file-name">${safe}</div><div class="file-meta">${f.is_dir ? 'مجلد' : f.size}</div></div>
                     </div>
                     <div class="file-actions">
-                        ${!f.is_dir ? `<button type="button" class="file-btn edit" data-file-action="edit"><i class="fas fa-pen"></i><span>تعديل</span></button>
+                        ${!f.is_dir ? `<button type="button" class="file-btn edit" data-file-action="edit"><i class="fas fa-pen-to-square"></i><span>تعديل الملف</span></button>
                         <button type="button" class="file-btn replace" data-file-action="replace"><i class="fas fa-repeat"></i><span>تبديل الملف</span></button>
                         <button type="button" class="file-btn download" data-file-action="download"><i class="fas fa-download"></i><span>تنزيل</span></button>` : ''}
                         <button type="button" class="file-btn rename" data-file-action="rename"><i class="fas fa-i-cursor"></i><span>تغيير الاسم</span></button>
@@ -1722,34 +1774,116 @@
     }
 
     async function editFile(name) {
-        const d = await apiJson(`/api/files/content/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`);
-        if (d.content === undefined) throw new Error('تعذر قراءة الملف');
+        const d = await apiJson(`/api/files/content/${encodeURIComponent(currentServer.folder)}/${encodeFilePath(name)}`);
+        if (d.content === undefined) throw new Error('تعذر قراءة الملف أو أنه ملف ثنائي غير قابل للتحرير');
         currentFile = name;
+        document.getElementById('editorFileName').textContent = name;
         document.getElementById('editorArea').value = d.content || '';
+        const sensitive = /(^|\/)\.env(?:\.|$)|secret|credential|token|config/i.test(name);
+        document.getElementById('editorSecurityNote').style.display = sensitive ? 'block' : 'none';
+        document.getElementById('editorDeployStatus').style.display = 'none';
+        document.getElementById('editorDeployStatus').textContent = '';
         document.getElementById('editorModal').classList.add('active');
+        document.getElementById('editorArea').focus();
+    }
+
+    function closeFileEditor() {
+        const modal = document.getElementById('editorModal');
+        if (modal) modal.classList.remove('active');
+        currentFile = null;
+    }
+
+    function setEditorBusy(busy, message = '') {
+        const save = document.getElementById('saveFileBtn');
+        const deploy = document.getElementById('saveDeployFileBtn');
+        const status = document.getElementById('editorDeployStatus');
+        if (save) save.disabled = !!busy;
+        if (deploy) deploy.disabled = !!busy;
+        if (status) {
+            status.style.display = message ? 'block' : 'none';
+            status.textContent = message;
+        }
     }
 
     async function saveFile() {
         if (!currentFile || !currentServer) return;
+        setEditorBusy(true, 'جاري حفظ محتوى الملف...');
         try {
             const content = document.getElementById('editorArea').value;
-            await apiJson(`/api/files/save/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(currentFile)}`, {
+            await apiJson(`/api/files/save/${encodeURIComponent(currentServer.folder)}/${encodeFilePath(currentFile)}`, {
                 method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content})
             });
-            showToast('تم حفظ الملف بنجاح', 'success');
-            document.getElementById('editorModal').classList.remove('active');
-            currentFile = null;
+            showToast('تم حفظ الملف بنجاح. لم تتم إعادة تشغيل المشروع.', 'success');
+            closeFileEditor();
             await loadFiles();
-        } catch (e) { showToast(e.message || 'فشل حفظ الملف', 'error'); }
+        } catch (e) {
+            setEditorBusy(false, 'فشل الحفظ: ' + (e.message || 'خطأ غير معروف'));
+            showToast(e.message || 'فشل حفظ الملف', 'error');
+        } finally {
+            const save = document.getElementById('saveFileBtn');
+            const deploy = document.getElementById('saveDeployFileBtn');
+            if (save) save.disabled = false;
+            if (deploy) deploy.disabled = false;
+        }
     }
 
-    function downloadFile(name) {
-        if (!currentServer) return;
-        const url = `/api/files/download/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`;
-        const a = document.createElement('a');
-        a.href = url; a.download = name.split('/').pop(); a.rel = 'noopener';
-        document.body.appendChild(a); a.click(); a.remove();
-        showToast('بدأ تنزيل الملف', 'success');
+    async function saveFileAndRedeploy() {
+        if (!currentFile || !currentServer) return;
+        const fileName = currentFile;
+        const folder = currentServer.folder;
+        if (!window.confirm(`حفظ التعديلات على «${fileName}» ثم إعادة نشر المشروع؟\nسيحاول النظام استعادة النسخة السابقة تلقائياً إذا فشل النشر.`)) return;
+        setEditorBusy(true, 'جاري حفظ الملف وتجهيز إعادة النشر...');
+        try {
+            const content = document.getElementById('editorArea').value;
+            const queued = await apiJson(`/api/files/save-and-deploy/${encodeURIComponent(folder)}/${encodeFilePath(fileName)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({content})
+            });
+            setEditorBusy(true, queued.message || 'تم حفظ الملف؛ جاري تثبيت الاعتماديات وإعادة النشر...');
+            const state = await waitForReplacementDeployment(folder);
+            showToast(state.message || 'تم حفظ الملف وإعادة نشر المشروع والتحقق منه', 'success');
+            closeFileEditor();
+            await loadFiles();
+            if (typeof loadServers === 'function') loadServers();
+        } catch (e) {
+            setEditorBusy(false, 'تعذرت إعادة النشر: ' + (e.message || 'خطأ غير معروف') + '\nراجع سجل المشروع لمعرفة التفاصيل.');
+            showToast(e.message || 'فشل حفظ الملف أو إعادة نشر المشروع', 'error');
+        } finally {
+            const save = document.getElementById('saveFileBtn');
+            const deploy = document.getElementById('saveDeployFileBtn');
+            if (save) save.disabled = false;
+            if (deploy) deploy.disabled = false;
+        }
+    }
+
+    async function downloadFile(name) {
+        if (!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        try {
+            const url = `/api/files/download/${encodeURIComponent(currentServer.folder)}/${encodeFilePath(name)}`;
+            const response = await fetch(url, {credentials:'same-origin'});
+            if (!response.ok) {
+                let detail = {}; try { detail = await response.json(); } catch (_) {}
+                throw new Error(detail.message || `فشل تنزيل الملف (HTTP ${response.status})`);
+            }
+            const blob = await response.blob();
+            if (!blob.size) throw new Error('لم يستلم المتصفح ملفاً صالحاً');
+            const objectUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = objectUrl; a.download = name.split('/').pop(); a.rel = 'noopener';
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+            showToast('تم تنزيل الملف بنجاح', 'success');
+        } catch (e) { showToast(e.message || 'فشل تنزيل الملف', 'error'); }
+    }
+
+    async function waitForReplacementDeployment(folder) {
+        const startedAt = Date.now();
+        while(Date.now() - startedAt < 15 * 60 * 1000) {
+            const state = await apiJson(`/api/files/replace-status/${encodeURIComponent(folder)}`);
+            if(state.status === 'succeeded') return state;
+            if(state.status === 'failed') throw new Error(state.message || 'فشلت إعادة النشر وتمت محاولة استعادة الملف السابق');
+            await websiteDelay(1500);
+        }
+        throw new Error('انتهت مهلة إعادة النشر؛ افتح سجل المشروع لمعرفة الحالة الحالية');
     }
 
     async function replaceFile(name) {
@@ -1757,19 +1891,31 @@
         const input = document.createElement('input');
         input.type = 'file'; input.accept = '*/*'; input.style.display = 'none';
         document.body.appendChild(input);
-        const picked = new Promise(resolve => { input.onchange = () => resolve(input.files?.[0] || null); });
+        const picked = new Promise(resolve => {
+            input.onchange = () => resolve(input.files?.[0] || null);
+            input.oncancel = () => resolve(null);
+        });
         input.click();
         const file = await picked;
         input.remove();
         if (!file) return;
-        if (!window.confirm(`استبدال الملف "${name}" بالملف "${file.name}"؟`)) return;
+        if (!window.confirm(`استبدال الملف «${name}» بالملف الجديد «${file.name}» ثم إعادة نشر المشروع؟`)) return;
         const fd = new FormData(); fd.append('file', file);
+        const folder = currentServer.folder;
         try {
-            const d = await apiJson(`/api/files/replace/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`, {method:'POST', body:fd});
-            showToast(d.message || 'تم استبدال الملف بنجاح', 'success');
+            const queued = await apiJson(`/api/files/replace/${encodeURIComponent(folder)}/${encodeFilePath(name)}`, {method:'POST', body:fd});
+            showToast(queued.message || 'تم رفع النسخة الجديدة؛ جاري إعادة النشر', 'info');
+            const state = await waitForReplacementDeployment(folder);
+            showToast(state.message || 'تم استبدال الملف والتحقق من المشروع', 'success');
             await loadFiles();
-        } catch(e) { showToast(e.message || 'فشل استبدال الملف', 'error'); }
+            await loadServers();
+        } catch(e) {
+            showToast(e.message || 'فشل استبدال الملف أو إعادة نشر المشروع', 'error');
+            await loadFiles();
+            await loadServers();
+        }
     }
+
 
     async function deleteFile(name) {
         if (!currentServer) return;
@@ -1825,17 +1971,29 @@
         if (!window.confirm(`فك ضغط "${name}"؟`)) return;
         try {
             showToast('جاري فك الضغط...');
-            const d = await apiJson(`/api/files/unzip/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`, {method:'POST'});
+            const d = await apiJson(`/api/files/unzip/${encodeURIComponent(currentServer.folder)}/${encodeFilePath(name)}`, {method:'POST'});
             showToast(d.message || 'تم فك الضغط', 'success');
             await loadFiles();
         } catch(e) { showToast(e.message || 'فشل فك الضغط', 'error'); }
     }
 
-    async function installPackages() { 
-        showToast('بدء التثبيت...'); 
-        const r = await fetch(`/api/server/install/${currentServer.folder}`, { method:'POST' }); 
-        const d = await r.json(); 
-        showToast(d.message, d.success?'success':'error'); 
+    async function installPackages() {
+        if (!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        showToast('جاري فحص ملفات الاعتماديات وبدء التثبيت...', 'info');
+        try {
+            const queued = await apiJson(`/api/server/install/${encodeURIComponent(currentServer.folder)}`, {method:'POST'});
+            if (!queued.queued) { showToast(queued.message || 'اكتمل تثبيت المكتبات', 'success'); return; }
+            const startedAt = Date.now();
+            while (Date.now() - startedAt < 10 * 60 * 1000) {
+                await websiteDelay(1500);
+                const state = await apiJson(`/api/server/provision-status/${encodeURIComponent(currentServer.folder)}`);
+                if (state.status === 'ready' || state.status === 'running') {
+                    showToast(state.message || 'اكتمل تثبيت المكتبات', 'success'); return;
+                }
+                if (state.status === 'failed') throw new Error(state.message || 'فشل تثبيت المكتبات؛ راجع السجل');
+            }
+            throw new Error('انتهت مهلة التثبيت؛ راجع سجل المشروع لمعرفة ما بقي');
+        } catch (e) { showToast(e.message || 'فشل تثبيت المكتبات', 'error'); }
     }
 
     function closeCreateFileModal(){ document.getElementById('createFileModal').classList.remove('active'); }
@@ -1852,32 +2010,34 @@
         document.getElementById('createFolderModal').classList.add('active'); 
     }
 
-    async function createFolder() { 
-        const name = document.getElementById('newFolderName').value.trim(); 
-        if(!name) return; 
-        const r = await fetch(`/api/files/create/${currentServer.folder}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:name, content:''}) });
-        const d = await r.json();
-        if(!d.success){ showToast(d.message || 'فشل إنشاء المجلد', 'error'); return; }
-        closeCreateFolderModal(); loadFiles(); 
+    async function createFolder() {
+        if (!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        const name = document.getElementById('newFolderName').value.trim();
+        if (!name) { showToast('اكتب اسم المجلد', 'error'); return; }
+        try {
+            const result = await apiJson(`/api/files/create-folder/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name})
+            });
+            closeCreateFolderModal();
+            await loadFiles();
+            showToast(result.message || 'تم إنشاء المجلد فعلياً', 'success');
+        } catch (e) { showToast(e.message || 'فشل إنشاء المجلد', 'error'); }
     }
 
-    async function unzipFile(name) { 
-        showToast('جاري فك الضغط...'); 
-        const r = await fetch(`/api/files/unzip/${encodeURIComponent(currentServer.folder)}/${encodeURIComponent(name)}`, { method:'POST' });
-        const d = await r.json().catch(()=>({success:false,message:'فشل فك الضغط'}));
-        showToast(d.message || (d.success ? 'تم فك الضغط' : 'فشل فك الضغط'), d.success ? 'success' : 'error');
-        loadFiles(); 
-    }
-
-    async function createFile() { 
-        const name = document.getElementById('newFileName').value.trim(); 
-        const content = document.getElementById('newFileContent').value; 
-        if(!name) return; 
-        const r = await fetch(`/api/files/create/${currentServer.folder}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:name,content}) });
-        const d = await r.json();
-        if(!d.success){ showToast(d.message || 'فشل إنشاء الملف', 'error'); return; }
-        closeCreateFileModal(); loadFiles(); 
-        loadStartupFiles(); 
+    async function createFile() {
+        if (!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        const name = document.getElementById('newFileName').value.trim();
+        const content = document.getElementById('newFileContent').value;
+        if (!name) { showToast('اكتب اسم الملف', 'error'); return; }
+        try {
+            const result = await apiJson(`/api/files/create/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:name,content})
+            });
+            closeCreateFileModal();
+            await loadFiles();
+            await loadStartupFiles();
+            showToast(result.message || 'تم إنشاء الملف فعلياً', 'success');
+        } catch (e) { showToast(e.message || 'فشل إنشاء الملف', 'error'); }
     }
 
     async function loadStartupFiles() { 
@@ -1892,37 +2052,43 @@
         if(select) select.innerHTML = '<option value="">-- اختر ملف التشغيل --</option>'+startupFiles.map(f=>`<option value="${f.name}" ${currentServer.startup_file===f.name?'selected':''}>${f.name}</option>`).join(''); 
     }
 
-    async function setStartupFile() { 
-        const filename = document.getElementById('startupFileSelect').value; 
-        if(!filename) return; 
-        await fetch(`/api/server/set-startup/${currentServer.folder}`, { 
-            method:'POST', 
-            headers:{'Content-Type':'application/json'}, 
-            body:JSON.stringify({filename}) 
-        }); 
-        showToast('تم تعيين ملف التشغيل', 'success'); 
+    async function setStartupFile() {
+        if (!currentServer) { showToast('افتح مشروعاً أولاً', 'error'); return; }
+        const filename = document.getElementById('startupFileSelect').value;
+        if (!filename) { showToast('اختر ملف التشغيل أولاً', 'error'); return; }
+        try {
+            const result = await apiJson(`/api/server/set-startup/${encodeURIComponent(currentServer.folder)}`, {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename})
+            });
+            currentServer.startup_file = filename;
+            showToast(result.message || 'تم تعيين ملف التشغيل', 'success');
+        } catch (e) { showToast(e.message || 'فشل تعيين ملف التشغيل', 'error'); }
     }
 
     // ===== دوال API =====
-    async function loadApiKey() { 
-        document.getElementById('currentApiKeyDisplay').innerText = 'لم يتم إنشاء مفتاح بعد. اضغط "إنشاء مفتاح جديد".'; 
+    async function loadApiKey() {
+        const display = document.getElementById('currentApiKeyDisplay');
+        if (!display) return;
+        try {
+            const data = await apiJson('/api/current_user');
+            display.innerText = data.api_key || 'لم يتم إنشاء مفتاح بعد. اضغط «إنشاء مفتاح جديد».';
+        } catch (e) { display.innerText = 'تعذر تحميل حالة مفتاح API'; }
     }
 
     async function generateApiKey() {
         try {
-            const res = await fetch('/api/create_api_key', { method: 'POST' });
-            const data = await res.json();
-            if(data.success) { 
-                document.getElementById('currentApiKeyDisplay').innerText = data.api_key; 
-                showToast('تم إنشاء مفتاح API جديد', 'success'); 
-            } else {
-                showToast('فشل إنشاء المفتاح', 'error');
-            }
-        } catch(e) { showToast('خطأ', 'error'); }
+            const data = await apiJson('/api/create_api_key', {method:'POST'});
+            document.getElementById('currentApiKeyDisplay').innerText = data.api_key;
+            showToast(data.message || 'تم إنشاء مفتاح API جديد', 'success');
+        } catch (e) { showToast(e.message || 'فشل إنشاء مفتاح API', 'error'); }
     }
 
-    async function revokeApiKey() { 
-        showToast('⚠️ هذه الميزة قيد التطوير', 'error'); 
+    function revokeApiKey() {
+        showConfirm('هل أنت متأكد من إبطال مفتاح API الحالي؟ أي تطبيق يستخدم المفتاح سيفقد الوصول فوراً.', async () => {
+            const data = await apiJson('/api/revoke_api_key', {method:'POST'});
+            document.getElementById('currentApiKeyDisplay').innerText = 'تم إبطال المفتاح. أنشئ مفتاحاً جديداً عند الحاجة.';
+            showToast(data.message || 'تم إبطال مفتاح API', 'success');
+        }, 'إبطال المفتاح');
     }
 
     async function logout() { 
